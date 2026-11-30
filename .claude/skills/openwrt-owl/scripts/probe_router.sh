@@ -31,6 +31,7 @@ SYS_USB="${OWL_SYS_USB:-/sys/bus/usb/devices}"
 ETC_DIR="${OWL_ETC_DIR:-/etc}"
 DHCP_LEASES="${OWL_DHCP_LEASES:-/tmp/dhcp.leases}"
 JSHN_SH="${OWL_JSHN_SH:-/usr/share/libubox/jshn.sh}"
+FUNCTIONS_SH="${OWL_FUNCTIONS_SH:-/lib/functions.sh}"
 
 echo "=== [SYSTEM] ==="
 if command -v ubus >/dev/null 2>&1; then
@@ -44,6 +45,35 @@ elif command -v opkg >/dev/null 2>&1; then
 else
 	echo "pkg_manager=none"
 fi
+
+missing_deps=""
+for bin in ubus uci awk ping ip; do
+	command -v "$bin" >/dev/null 2>&1 || missing_deps="$missing_deps $bin"
+done
+[ -r "$FUNCTIONS_SH" ] || missing_deps="$missing_deps functions.sh"
+[ -r "$JSHN_SH" ] || missing_deps="$missing_deps jshn.sh"
+ubus_wl=0
+if command -v ubus >/dev/null 2>&1 && ubus list network.wireless >/dev/null 2>&1; then
+	ubus_wl=1
+fi
+wifi_cli="none"
+if command -v iw >/dev/null 2>&1; then
+	wifi_cli="iw"
+elif command -v iwinfo >/dev/null 2>&1; then
+	wifi_cli="iwinfo"
+fi
+tar_ok=0
+command -v tar >/dev/null 2>&1 && tar_ok=1
+ping_w=0
+if command -v ping >/dev/null 2>&1 && ! ping -c 1 -W 1 127.0.0.1 2>&1 | grep -qiE 'invalid|unrecognized|illegal'; then
+	ping_w=1
+fi
+missing_deps="${missing_deps# }"
+compat_st="ok"
+if [ -n "$missing_deps" ] || [ "$ubus_wl" = "0" ] || [ "$ping_w" = "0" ]; then
+	compat_st="warn"
+fi
+echo "compat_check=$compat_st wifi_cli=$wifi_cli ubus_wireless=$ubus_wl tar_present=$tar_ok ping_w=$ping_w missing=${missing_deps:-none}"
 
 if [ -d /overlay ]; then
 	ov_kb="$(df -k /overlay 2>/dev/null | awk 'END { print $(NF-2) + 0 }')"

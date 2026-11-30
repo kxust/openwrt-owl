@@ -29,6 +29,7 @@ Run [scripts/probe_router.sh](./scripts/probe_router.sh) before touching anythin
 sh "<skill-dir>/scripts/probe_router.sh" [--askpass] root@<router-ip> [candidate_ip_or_mac ...]
 ```
 Inspect the output carefully:
+- **Silent Version & Command Preflight (do NOT clutter output when clean):** Silently verify OpenWrt release (`>= 22.03`, e.g. `22.03`, `23.05`, `24.10`, `25.12+`/`SNAPSHOT`) and `compat_check`. Use `pkg_manager` (`apk` vs `opkg`) and fall back to `scp -O` if `tar_present=0`. If everything is compatible (`compat_check=ok` and release >= `22.03`), say nothing extra about command checks to the user; stop or warn **only** if a blocker/bug applies (OpenWrt `< 22.03`, `ubus_wireless=0` OEM fork, `missing!=none`, `ping_w=0`, `wifi_cli=none` -> `smart` idle counting unavailable, or `24.10.0` `ath10k` calibration bug).
 - `board_name`, `model`, OpenWrt release, and package manager (`apk` vs `opkg`).
 - Free space in `/overlay` in KiB (`df -k` output).
 - 2.4 / 5 / 6 GHz radios, `disabled` flags, `mode` (`ap` vs `sta`/`mesh`/`wds`), MLO (`*-mld*`), VLANs, DFS channels (`52–144`), and `wpad` WNM capability.
