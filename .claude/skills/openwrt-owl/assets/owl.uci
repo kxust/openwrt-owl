@@ -1,0 +1,51 @@
+config owl 'main'
+	# Set to '1' only after verifying canary_ip / wired detectors and running --test-owl
+	option enabled '0'
+
+	# Profile:
+	#   comfort    - LEDs + optional hooks/cpufreq only (never turns off 5/6 GHz)
+	#   smart      - (recommended) LEDs immediately, 5/6 GHz off after idle_minutes below threshold
+	#   aggressive - LEDs + 5/6 GHz off immediately upon confirmed blackout
+	option profile 'smart'
+
+	# Polling and hysteresis (outage_cycles * poll_interval = 90s debounce by default)
+	option poll_interval '30'
+	option outage_cycles '3'
+	option recovery_cycles '1'
+
+	# Smart Low-Power 5/6 GHz idle parameters
+	option traffic_threshold_kbps '500'
+	option idle_minutes '4'
+
+	# Allow disabling 5/6 GHz even if some SSIDs/VLANs are not mirrored on 2.4 GHz (0 = safe)
+	option allow_vlan_mismatch '0'
+
+	# 230V grid detectors (non-UPS devices). Configure >= 2 independent 2.4 GHz static IPs/MACs,
+	# or wired non-UPS port + >= 1 Wi-Fi canary.
+	# Example:
+	#   list canary_ip '192.168.1.50'
+	#   list canary_ip '192.168.1.51'
+	#   list canary_mac 'aa:bb:cc:dd:ee:ff'
+	#   list canary_sw_port '2'
+	#   list canary_net_iface 'lan2'
+	option sw_dev 'switch0'
+
+	# Optional USB-UPS (NUT upsc name, e.g. 'ups@localhost') or hwmon millivolt sysfs file
+	option nut_ups ''
+	option hwmon_volt_file ''
+	option hwmon_min_mv '0'
+
+	# Hardware actuators (all runtime-only in /tmp, zero flash writes)
+	option manage_leds '1'
+	option power_led_heartbeat '0'
+	option power_led_name ''
+
+	# Optional 2.5GbE/10GbE downshift via ethtool (DSA / multi-NIC only; auto-protects WAN/reassigned WAN, canary ports, and eth0 on swconfig)
+	option downshift_2500m '0'
+	option downshift_speed '1000'
+	# list protected_port 'eth0'
+
+	# Optional CPU governor tuning (ARM schedutil/ondemand; skips intel_pstate and SoCs without cpufreq)
+	option manage_cpufreq '1'
+
+	option debug '0'

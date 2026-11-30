@@ -1,0 +1,48 @@
+#!/bin/sh
+# openwrt-owl button override handler (OpenWrt Low-power)
+
+[ "$ACTION" = "released" ] || exit 0
+
+case "${SEEN:-0}" in
+	*[!0-9]*|'') seen=0 ;;
+	*) seen="$SEEN" ;;
+esac
+
+STATE_DIR="${OWL_STATE_DIR:-/tmp/owl}"
+OVR="$STATE_DIR/override"
+PID_FILE="$STATE_DIR/daemon.pid"
+BTN_NAME="$(basename "$0")"
+ORIG_HANDLER="/etc/rc.button/${BTN_NAME}.orig"
+
+pid_is_daemon() {
+	local p="$1"
+	[ -n "$p" ] || return 1
+	kill -0 "$p" 2>/dev/null || return 1
+	if [ -r "/proc/$p/cmdline" ]; then
+		tr '\000' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "owld" && return 0
+		return 1
+	fi
+	return 0
+}
+
+pid="$(cat "$PID_FILE" 2>/dev/null)"
+
+if [ "$seen" -gt 3 ] || ! pid_is_daemon "$pid"; then
+	if [ -x "$ORIG_HANDLER" ]; then
+		exec "$ORIG_HANDLER" "$@"
+	fi
+	exit 0
+fi
+
+mkdir -p "$STATE_DIR"
+cur="$(cat "$OVR" 2>/dev/null || echo AUTO)"
+case "$cur" in
+	AUTO)         next="FORCE_NORMAL" ;;
+	FORCE_NORMAL) next="FORCE_OWL" ;;
+	*)            next="AUTO" ;;
+esac
+
+printf '%s\n' "$next" > "$OVR"
+logger -t owl "Button override ($BTN_NAME): $cur -> $next"
+kill -USR1 "$pid" 2>/dev/null
+exit 0

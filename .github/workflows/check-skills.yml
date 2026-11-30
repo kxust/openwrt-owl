@@ -1,0 +1,33 @@
+name: Verify openwrt-owl & Agent Skill
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check skill mirror sync (.agents vs .claude)
+        run: diff -rq .agents/skills/openwrt-owl .claude/skills/openwrt-owl
+      - name: Check openwrt/ vs skill assets/ parity
+        run: |
+          diff -q openwrt/usr/sbin/owld .agents/skills/openwrt-owl/assets/owld
+          diff -q openwrt/etc/init.d/owl .agents/skills/openwrt-owl/assets/owl.init
+          diff -q openwrt/etc/config/owl .agents/skills/openwrt-owl/assets/owl.uci
+          diff -q openwrt/etc/rc.button/wps .agents/skills/openwrt-owl/assets/wps.button
+          diff -q openwrt/install.sh .agents/skills/openwrt-owl/assets/install.sh
+      - name: Check POSIX shell syntax (sh -n)
+        run: |
+          for f in \
+            openwrt/usr/sbin/owld \
+            openwrt/etc/init.d/owl \
+            openwrt/etc/rc.button/wps \
+            openwrt/install.sh \
+            openwrt/examples/owl-on.sh \
+            openwrt/examples/owl-off.sh \
+            .agents/skills/openwrt-owl/scripts/probe_router.sh
+          do
+            sh -n "$f"
+          done

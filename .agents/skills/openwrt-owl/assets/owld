@@ -1,0 +1,1550 @@
+#!/bin/sh
+# owld - OpenWrt Low-power (openwrt-owl) Zero-Flash Blackout Daemon (22.03-25.12)
+# Pure POSIX/BusyBox ash, zero external dependencies, all runtime state in RAM (/tmp).
+
+VERSION="1.0.0"
+
+STATE_DIR="${OWL_STATE_DIR:-/tmp/owl}"
+SYS_LEDS="${OWL_SYS_LEDS:-/sys/class/leds}"
+SYS_NET="${OWL_SYS_NET:-/sys/class/net}"
+SYS_CPUFREQ="${OWL_SYS_CPUFREQ:-/sys/devices/system/cpu/cpufreq}"
+PROC_UPTIME="${OWL_PROC_UPTIME:-/proc/uptime}"
+DHCP_LEASES="${OWL_DHCP_LEASES:-/tmp/dhcp.leases}"
+LED_INIT="${OWL_LED_INIT:-/etc/init.d/led}"
+HOOK_DIR="${OWL_HOOK_DIR:-/etc/owl.d}"
+JSHN_SH="${OWL_JSHN_SH:-/usr/share/libubox/jshn.sh}"
+FUNCTIONS_SH="${OWL_FUNCTIONS_SH:-/lib/functions.sh}"
+
+LOCK_DIR="$STATE_DIR/.lock"
+PID_FILE="$STATE_DIR/daemon.pid"
+OVR_FILE="$STATE_DIR/override"
+LED_BAK="$STATE_DIR/leds.bak"
+RADIOS_DOWN_FILE="$STATE_DIR/radios_down"
+PORTS_BAK="$STATE_DIR/ports.bak"
+CPUFREQ_BAK="$STATE_DIR/cpufreq.bak"
+IFSTATS_FILE="$STATE_DIR/ifstats"
+STATE_FILE="$STATE_DIR/state"
+DEADMAN_FILE="$STATE_DIR/deadman.armed"
+
+# Runtime configuration defaults (populated by load_config)
+ENABLED=0
+PROFILE="smart"
+POLL_INTERVAL=30
+OUTAGE_CYCLES=3
+RECOVERY_CYCLES=1
+TRAFFIC_THRESHOLD_KBPS=500
+IDLE_MINUTES=4
+ALLOW_VLAN_MISMATCH=0
+SW_DEV="switch0"
+NUT_UPS=""
+HWMON_VOLT_FILE=""
+HWMON_MIN_MV=0
+MANAGE_LEDS=1
+POWER_LED_HEARTBEAT=0
+POWER_LED_NAME=""
+DOWNSHIFT_2500M=0
+DOWNSHIFT_SPEED=1000
+MANAGE_CPUFREQ=1
+DEBUG=0
+CANARY_IPS=""
+CANARY_MACS=""
+CANARY_SW_PORTS=""
+CANARY_NET_IFACES=""
+PROTECTED_PORTS=""
+AUTO_PROTECTED_PORTS=""
+
+SLEEP_PID=""
+STOP_REQ=0
+WAKE_REQ=0
+LOCK_HELD=0
+NO_DETECTOR_WARNED=0
+
+log_info() {
+	logger -t owl -p daemon.info "$*" 2>/dev/null || true
+}
+
+log_warn() {
+	logger -t owl -p daemon.warn "$*" 2>/dev/null || true
+}
+
+log_dbg() {
+	[ "$DEBUG" = "1" ] && logger -t owl -p daemon.debug "$*" 2>/dev/null || true
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+is_valid_name() {
+	case "$1" in
+		''|*[!A-Za-z0-9_.:@-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+is_valid_ipv4() {
+	local ip="$1" old_ifs o1 o2 o3 o4
+	case "$ip" in
+		*[!0-9.]*|.*|*.|*..*) return 1 ;;
+	esac
+	old_ifs="$IFS"
+	IFS='.'
+	set -- $ip
+	IFS="$old_ifs"
+	[ "$#" -eq 4 ] || return 1
+	for o1 in "$1" "$2" "$3" "$4"; do
+		is_uint "$o1" || return 1
+		[ "$o1" -le 255 ] || return 1
+	done
+	return 0
+}
+
+is_valid_ipv6() {
+	case "$1" in
+		*:*)
+			case "$1" in
+				*[!0-9a-fA-F:]*) return 1 ;;
+				*) return 0 ;;
+			esac
+			;;
+		*) return 1 ;;
+	esac
+}
+
+is_valid_ip() {
+	is_valid_ipv4 "$1" || is_valid_ipv6 "$1"
+}
+
+is_valid_mac() {
+	case "$1" in
+		[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
+			return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+to_lower() {
+	printf '%s' "$1" | tr 'A-F' 'a-f'
+}
+
+is_valid_hwmon_path() {
+	case "$1" in
+		/sys/*)
+			case "$1" in
+				*..*|*[!A-Za-z0-9_./-]*) return 1 ;;
+				*) return 0 ;;
+			esac
+			;;
+		*) return 1 ;;
+	esac
+}
+
+append_unique_word() {
+	local list="$1" item="$2"
+	case " $list " in
+		*" $item "*) printf '%s' "$list" ;;
+		*)
+			if [ -z "$list" ]; then
+				printf '%s' "$item"
+			else
+				printf '%s %s' "$list" "$item"
+			fi
+			;;
+	esac
+}
+
+acquire_lock() {
+	local i=0 holder
+	mkdir -p "$STATE_DIR"
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		if [ -f "$LOCK_DIR/pid" ]; then
+			holder="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
+			if [ -z "$holder" ] || ! kill -0 "$holder" 2>/dev/null; then
+				rm -rf "$LOCK_DIR" 2>/dev/null || true
+				continue
+			fi
+		elif [ "$i" -ge 2 ]; then
+			rm -rf "$LOCK_DIR" 2>/dev/null || true
+			continue
+		fi
+		i=$((i + 1))
+		[ "$i" -ge 12 ] && {
+			log_warn "Lock timeout held by PID ${holder:-unknown}"
+			return 1
+		}
+		sleep 1
+	done
+	printf '%s\n' "$$" > "$LOCK_DIR/pid"
+	LOCK_HELD=1
+	return 0
+}
+
+release_lock() {
+	if [ "$LOCK_HELD" = "1" ]; then
+		rm -rf "$LOCK_DIR" 2>/dev/null || true
+		LOCK_HELD=0
+	fi
+}
+
+uptime_sec() {
+	local up
+	up="$(cut -d. -f1 "$PROC_UPTIME" 2>/dev/null)"
+	is_uint "$up" && printf '%s\n' "$up" || printf '0\n'
+}
+
+_cb_canary_ip() {
+	local v w
+	for w in $1; do
+		if is_valid_ip "$w"; then
+			CANARY_IPS="$(append_unique_word "$CANARY_IPS" "$w")"
+		else
+			log_warn "Ignoring invalid canary_ip: $w"
+		fi
+	done
+}
+
+_cb_canary_mac() {
+	local w lm
+	for w in $1; do
+		if is_valid_mac "$w"; then
+			lm="$(to_lower "$w")"
+			CANARY_MACS="$(append_unique_word "$CANARY_MACS" "$lm")"
+		else
+			log_warn "Ignoring invalid canary_mac: $w"
+		fi
+	done
+}
+
+_cb_canary_sw_port() {
+	local w
+	for w in $1; do
+		if is_uint "$w"; then
+			CANARY_SW_PORTS="$(append_unique_word "$CANARY_SW_PORTS" "$w")"
+		else
+			log_warn "Ignoring invalid canary_sw_port: $w"
+		fi
+	done
+}
+
+_cb_canary_net_iface() {
+	local w
+	for w in $1; do
+		if is_valid_name "$w"; then
+			CANARY_NET_IFACES="$(append_unique_word "$CANARY_NET_IFACES" "$w")"
+		else
+			log_warn "Ignoring invalid canary_net_iface: $w"
+		fi
+	done
+}
+
+_cb_protected_port() {
+	local w
+	for w in $1; do
+		if is_valid_name "$w"; then
+			PROTECTED_PORTS="$(append_unique_word "$PROTECTED_PORTS" "$w")"
+		else
+			log_warn "Ignoring invalid protected_port: $w"
+		fi
+	done
+}
+
+load_config() {
+	local val
+	CANARY_IPS=""
+	CANARY_MACS=""
+	CANARY_SW_PORTS=""
+	CANARY_NET_IFACES=""
+	PROTECTED_PORTS=""
+	AUTO_PROTECTED_PORTS=""
+
+	if [ ! -r "$FUNCTIONS_SH" ]; then
+		log_warn "Missing $FUNCTIONS_SH; using defaults"
+		return 1
+	fi
+	. "$FUNCTIONS_SH"
+	config_load owl || return 1
+
+	config_get_bool ENABLED main enabled 0
+	config_get PROFILE main profile "smart"
+	case "$PROFILE" in
+		comfort|smart|aggressive) ;;
+		*) log_warn "Invalid profile '$PROFILE', falling back to 'smart'"; PROFILE="smart" ;;
+	esac
+
+	config_get val main poll_interval 30
+	is_uint "$val" && [ "$val" -ge 5 ] && POLL_INTERVAL="$val"
+
+	config_get val main outage_cycles 3
+	is_uint "$val" && [ "$val" -ge 1 ] && OUTAGE_CYCLES="$val"
+
+	config_get val main recovery_cycles 1
+	is_uint "$val" && [ "$val" -ge 1 ] && RECOVERY_CYCLES="$val"
+
+	config_get val main traffic_threshold_kbps 500
+	is_uint "$val" && TRAFFIC_THRESHOLD_KBPS="$val"
+
+	config_get val main idle_minutes 4
+	is_uint "$val" && [ "$val" -ge 1 ] && IDLE_MINUTES="$val"
+
+	config_get_bool ALLOW_VLAN_MISMATCH main allow_vlan_mismatch 0
+
+	config_get val main sw_dev "switch0"
+	is_valid_name "$val" && SW_DEV="$val"
+
+	config_get val main nut_ups ""
+	if [ -n "$val" ]; then
+		is_valid_name "$val" && NUT_UPS="$val" || log_warn "Invalid nut_ups ignored"
+	fi
+
+	config_get val main hwmon_volt_file ""
+	if [ -n "$val" ]; then
+		is_valid_hwmon_path "$val" && HWMON_VOLT_FILE="$val" || log_warn "Invalid hwmon_volt_file ignored"
+	fi
+
+	config_get val main hwmon_min_mv 0
+	is_uint "$val" && HWMON_MIN_MV="$val"
+
+	config_get_bool MANAGE_LEDS main manage_leds 1
+	config_get_bool POWER_LED_HEARTBEAT main power_led_heartbeat 0
+	config_get val main power_led_name ""
+	[ -n "$val" ] && is_valid_name "$val" && POWER_LED_NAME="$val"
+
+	config_get_bool DOWNSHIFT_2500M main downshift_2500m 0
+	config_get val main downshift_speed 1000
+	case "$val" in
+		100|1000) DOWNSHIFT_SPEED="$val" ;;
+		*) DOWNSHIFT_SPEED=1000 ;;
+	esac
+
+	config_get_bool MANAGE_CPUFREQ main manage_cpufreq 1
+	config_get_bool DEBUG main debug 0
+
+	config_list_foreach main canary_ip _cb_canary_ip
+	config_list_foreach main canary_mac _cb_canary_mac
+	config_list_foreach main canary_sw_port _cb_canary_sw_port
+	config_list_foreach main canary_net_iface _cb_canary_net_iface
+	config_list_foreach main protected_port _cb_protected_port
+	refresh_auto_protected_ports
+	return 0
+}
+
+[ -r "$JSHN_SH" ] && . "$JSHN_SH"
+
+_read_json_network_values() {
+	local ntype nkeys nk nval
+	json_get_type ntype network 2>/dev/null || return 0
+	case "$ntype" in
+		array|object)
+			if json_select network 2>/dev/null; then
+				json_get_keys nkeys
+				for nk in $nkeys; do
+					nval=""
+					json_get_var nval "$nk"
+					[ -n "$nval" ] && printf '%s\n' "$nval"
+				done
+				json_select ..
+			fi
+			;;
+		string)
+			nval=""
+			json_get_var nval network
+			[ -n "$nval" ] && printf '%s\n' "$nval"
+			;;
+	esac
+}
+
+is_uci_radio_disabled() {
+	local r="$1" val
+	val="$(uci -q get "wireless.${r}.disabled" 2>/dev/null)"
+	[ "$val" = "1" ]
+}
+
+get_2g_ap_networks() {
+	local status radios r band hwmode is_up ifaces i mode
+	command -v ubus >/dev/null 2>&1 || return 0
+	status="$(ubus call network.wireless status 2>/dev/null)" || return 1
+	[ -n "$status" ] || return 0
+
+	json_init
+	json_load "$status" || return 1
+	json_get_keys radios
+	for r in $radios; do
+		band=""; hwmode=""; is_up=0
+		is_uci_radio_disabled "$r" && continue
+		json_select "$r" 2>/dev/null || continue
+		json_get_var is_up up
+		if json_select config 2>/dev/null; then
+			json_get_var band band
+			json_get_var hwmode hwmode
+			json_select ..
+		fi
+		if [ "$is_up" = "1" ]; then
+			case "$band:$hwmode" in
+				2g:*|:11b|:11g|:11ng)
+					if json_select interfaces 2>/dev/null; then
+						json_get_keys ifaces
+						for i in $ifaces; do
+							mode=""
+							json_select "$i" 2>/dev/null || continue
+							if json_select config 2>/dev/null; then
+								json_get_var mode mode
+								if [ "$mode" = "ap" ]; then
+									_read_json_network_values
+								fi
+								json_select ..
+							fi
+							json_select ..
+						done
+						json_select ..
+					fi
+					;;
+			esac
+		fi
+		json_select ..
+	done | sort -u
+}
+
+get_owl_radios() {
+	local allow_mismatch="${1:-$ALLOW_VLAN_MISMATCH}"
+	local nets_2g status radios r band hwmode ifaces i mode ifname mld wds
+	local unsafe iface_count nvals nv
+
+	nets_2g="$(get_2g_ap_networks | tr '\n' ' ')"
+	nets_2g=" ${nets_2g} "
+	[ "$nets_2g" = "  " ] && return 0
+
+	status="$(ubus call network.wireless status 2>/dev/null)" || return 1
+	[ -n "$status" ] || return 0
+
+	json_init
+	json_load "$status" || return 1
+	json_get_keys radios
+	for r in $radios; do
+		band=""; hwmode=""; unsafe=0; iface_count=0
+		is_uci_radio_disabled "$r" && continue
+		json_select "$r" 2>/dev/null || continue
+		if json_select config 2>/dev/null; then
+			json_get_var band band
+			json_get_var hwmode hwmode
+			json_select ..
+		fi
+		case "$band:$hwmode" in
+			5g:*|6g:*|:11a|:11na|:11ac|:11ax)
+				if json_select interfaces 2>/dev/null; then
+					json_get_keys ifaces
+					for i in $ifaces; do
+						iface_count=$((iface_count + 1))
+						mode=""; ifname=""; mld=""; wds=""
+						json_select "$i" 2>/dev/null || continue
+						json_get_var ifname ifname
+						if json_select config 2>/dev/null; then
+							json_get_var mode mode
+							json_get_var mld mld
+							json_get_var wds wds
+							case "$mode" in
+								ap) ;;
+								*) unsafe=1 ;;
+							esac
+							[ "$wds" = "1" ] && unsafe=1
+							case "$ifname" in
+								*-mld*) unsafe=1 ;;
+							esac
+							[ -n "$mld" ] && unsafe=1
+
+							if [ "$allow_mismatch" != "1" ]; then
+								nvals="$(_read_json_network_values)"
+								if [ -z "$nvals" ]; then
+									unsafe=1
+								else
+									for nv in $nvals; do
+										case "$nets_2g" in
+											*" $nv "*) ;;
+											*) unsafe=1 ;;
+										esac
+									done
+								fi
+							fi
+							json_select ..
+						else
+							unsafe=1
+						fi
+						json_select ..
+					done
+					json_select ..
+				fi
+				[ "$iface_count" -gt 0 ] && [ "$unsafe" = "0" ] && printf '%s\n' "$r"
+				;;
+		esac
+		json_select ..
+	done
+}
+
+get_radio_ifnames() {
+	local target="$1" status ifaces i ifname
+	status="$(ubus call network.wireless status 2>/dev/null)" || return 1
+	[ -n "$status" ] || return 0
+	json_init
+	json_load "$status" || return 1
+	json_select "$target" 2>/dev/null || return 0
+	if json_select interfaces 2>/dev/null; then
+		json_get_keys ifaces
+		for i in $ifaces; do
+			ifname=""
+			json_select "$i" 2>/dev/null || continue
+			json_get_var ifname ifname
+			json_select ..
+			[ -n "$ifname" ] && printf '%s\n' "$ifname"
+		done
+		json_select ..
+	fi
+	json_select ..
+}
+
+is_radio_up() {
+	local target="$1" status up_val
+	status="$(ubus call network.wireless status 2>/dev/null)" || return 1
+	[ -n "$status" ] || return 1
+	json_init
+	json_load "$status" || return 1
+	json_select "$target" 2>/dev/null || return 1
+	json_get_var up_val up
+	[ "$up_val" = "1" ]
+}
+
+# Updates per-interface byte counters and prints: "<valid_0_or_1> <clients_known_0_or_1> <clients> <kbps>"
+measure_radios_traffic() {
+	local radios="$1" dt="$2"
+	local r ifname clients=0 clients_known=0 c idx rx tx
+	local curr_file="$STATE_DIR/ifstats.curr"
+	local delta_bytes="0" valid=0 kbps=0
+
+	if command -v iw >/dev/null 2>&1 || command -v iwinfo >/dev/null 2>&1; then
+		clients_known=1
+	fi
+
+	: > "$curr_file"
+	for r in $radios; do
+		for ifname in $(get_radio_ifnames "$r"); do
+			[ -d "$SYS_NET/$ifname" ] || continue
+			idx="$(cat "$SYS_NET/$ifname/ifindex" 2>/dev/null)"
+			rx="$(cat "$SYS_NET/$ifname/statistics/rx_bytes" 2>/dev/null)"
+			tx="$(cat "$SYS_NET/$ifname/statistics/tx_bytes" 2>/dev/null)"
+			is_uint "$idx" || idx=0
+			is_uint "$rx" || rx=0
+			is_uint "$tx" || tx=0
+			printf '%s|%s|%s|%s\n' "$ifname" "$idx" "$rx" "$tx" >> "$curr_file"
+			if command -v iw >/dev/null 2>&1; then
+				c="$(iw dev "$ifname" station dump 2>/dev/null | awk '/^Station /{n++} END{print n+0}')"
+				is_uint "$c" || c=0
+				clients=$((clients + c))
+			elif command -v iwinfo >/dev/null 2>&1; then
+				c="$(iwinfo "$ifname" assoclist 2>/dev/null | awk '/^[0-9A-Fa-f]{2}:/{n++} END{print n+0}')"
+				is_uint "$c" || c=0
+				clients=$((clients + c))
+			fi
+		done
+	done
+
+	if [ -f "$IFSTATS_FILE" ] && [ "$dt" -gt 0 ]; then
+		valid=1
+		delta_bytes="$(awk -F'|' '
+			function udelta(p, c) {
+				if (c >= p) return c - p
+				if (p >= 2147483648 && p < 4294967296 && c < 2147483648)
+					return (4294967296 - p) + c
+				return 0
+			}
+			NR == FNR {
+				p_idx[$1] = $2; p_rx[$1] = $3 + 0; p_tx[$1] = $4 + 0
+				next
+			}
+			{
+				if ($1 in p_idx && p_idx[$1] == $2) {
+					sum += udelta(p_rx[$1], $3 + 0)
+					sum += udelta(p_tx[$1], $4 + 0)
+				}
+			}
+			END { printf "%.0f\n", sum + 0 }
+		' "$IFSTATS_FILE" "$curr_file")"
+		kbps="$(awk -v d="$delta_bytes" -v dt="$dt" 'BEGIN {
+			if (dt <= 0) { print 0; exit }
+			printf "%.0f\n", (d * 8) / (dt * 1000)
+		}')"
+	fi
+
+	mv -f "$curr_file" "$IFSTATS_FILE" 2>/dev/null || cp "$curr_file" "$IFSTATS_FILE"
+	printf '%d %d %d %s\n' "$valid" "$clients_known" "$clients" "$kbps"
+}
+
+resolve_mac_to_ip() {
+	local target ip=""
+	target="$(to_lower "$1")"
+
+	if command -v uci >/dev/null 2>&1; then
+		ip="$(uci show dhcp 2>/dev/null | awk -v target="$target" '
+			/^dhcp\.[^.=]+\.mac=/ {
+				sec = $0; sub(/^dhcp\./, "", sec); sub(/\.mac=.*$/, "", sec)
+				val = $0; sub(/^[^=]+=/, "", val); gsub(/\x27/, "", val)
+				n = split(tolower(val), arr, /[[:space:]]+/)
+				for (i = 1; i <= n; i++) {
+					if (arr[i] == target) matched[sec] = 1
+				}
+			}
+			/^dhcp\.[^.=]+\.ip=/ {
+				sec = $0; sub(/^dhcp\./, "", sec); sub(/\.ip=.*$/, "", sec)
+				val = $0; sub(/^[^=]+=/, "", val); gsub(/\x27/, "", val)
+				ips[sec] = val
+			}
+			END {
+				for (s in matched) {
+					if (s in ips && ips[s] != "") { print ips[s]; exit }
+				}
+			}
+		')"
+		if is_valid_ip "$ip"; then
+			printf '%s\n' "$ip"
+			return 0
+		fi
+	fi
+
+	if [ -r "$DHCP_LEASES" ]; then
+		ip="$(awk -v target="$target" 'tolower($2) == target { print $3; exit }' "$DHCP_LEASES" 2>/dev/null)"
+		if is_valid_ip "$ip"; then
+			printf '%s\n' "$ip"
+			return 0
+		fi
+	fi
+
+	if command -v ip >/dev/null 2>&1; then
+		# Prefer IPv4, fallback to non-link-local IPv6; never return bare fe80:: (ping6 requires %iface)
+		ip="$(ip neigh show 2>/dev/null | awk -v target="$target" '
+			{
+				for (i = 1; i <= NF; i++) {
+					if ($i == "lladdr" && tolower($(i+1)) == target) {
+						addr = $1
+						if (addr !~ /:/) { v4 = addr; exit }
+						if (tolower(addr) !~ /^fe80:/ && v6 == "") v6 = addr
+						break
+					}
+				}
+			}
+			END { if (v4 != "") print v4; else if (v6 != "") print v6 }
+		')"
+		if is_valid_ip "$ip"; then
+			printf '%s\n' "$ip"
+			return 0
+		fi
+	fi
+
+	return 1
+}
+
+check_grid_online() {
+	local p ip mac r_ip ips_to_ping="" pids="" pid rc=1 detectors=0 ups_st mv
+
+	if [ -n "$NUT_UPS" ] && command -v upsc >/dev/null 2>&1; then
+		detectors=$((detectors + 1))
+		ups_st="$(upsc "$NUT_UPS" ups.status 2>/dev/null)"
+		case "$ups_st" in
+			*OL*) return 0 ;;
+			*OB*) return 1 ;;
+		esac
+	fi
+
+	if [ -n "$HWMON_VOLT_FILE" ] && [ -r "$HWMON_VOLT_FILE" ] && [ "$HWMON_MIN_MV" -gt 0 ]; then
+		detectors=$((detectors + 1))
+		mv="$(cat "$HWMON_VOLT_FILE" 2>/dev/null)"
+		if is_uint "$mv"; then
+			[ "$mv" -ge "$HWMON_MIN_MV" ] && return 0 || return 1
+		fi
+	fi
+
+	if [ -n "$CANARY_SW_PORTS" ] && command -v swconfig >/dev/null 2>&1; then
+		detectors=$((detectors + 1))
+		for p in $CANARY_SW_PORTS; do
+			if swconfig dev "$SW_DEV" port "$p" get link 2>/dev/null | grep -q "link:up"; then
+				return 0
+			fi
+		done
+	fi
+
+	if [ -n "$CANARY_NET_IFACES" ]; then
+		detectors=$((detectors + 1))
+		for p in $CANARY_NET_IFACES; do
+			if [ "$(cat "$SYS_NET/$p/carrier" 2>/dev/null)" = "1" ]; then
+				return 0
+			fi
+		done
+	fi
+
+	for ip in $CANARY_IPS; do
+		ips_to_ping="$(append_unique_word "$ips_to_ping" "$ip")"
+	done
+	if [ -n "$CANARY_MACS" ]; then
+		detectors=$((detectors + 1))
+		for mac in $CANARY_MACS; do
+			r_ip="$(resolve_mac_to_ip "$mac" 2>/dev/null)" || true
+			if [ -n "$r_ip" ] && is_valid_ip "$r_ip"; then
+				ips_to_ping="$(append_unique_word "$ips_to_ping" "$r_ip")"
+			fi
+		done
+	elif [ -n "$CANARY_IPS" ]; then
+		detectors=$((detectors + 1))
+	fi
+
+	if [ -n "$ips_to_ping" ]; then
+		for ip in $ips_to_ping; do
+			if is_valid_ipv6 "$ip"; then
+				if command -v ping6 >/dev/null 2>&1; then
+					ping6 -c 3 -W 2 -q "$ip" >/dev/null 2>&1 &
+				else
+					ping -6 -c 3 -W 2 -q "$ip" >/dev/null 2>&1 &
+				fi
+			else
+				ping -c 3 -W 2 -q "$ip" >/dev/null 2>&1 &
+			fi
+			pids="$pids $!"
+		done
+		for pid in $pids; do
+			if [ "$STOP_REQ" = "1" ]; then
+				kill $pids 2>/dev/null || true
+				wait $pids 2>/dev/null || true
+				return 0
+			fi
+			if wait "$pid" 2>/dev/null; then
+				rc=0
+			fi
+		done
+		if [ "$STOP_REQ" = "1" ]; then
+			kill $pids 2>/dev/null || true
+			wait $pids 2>/dev/null || true
+			return 0
+		fi
+		return "$rc"
+	fi
+
+	if [ "$detectors" -eq 0 ]; then
+		if [ "$NO_DETECTOR_WARNED" = "0" ]; then
+			log_warn "No outage detectors configured; assuming grid online (fail-safe)"
+			NO_DETECTOR_WARNED=1
+		fi
+		return 0
+	fi
+
+	return 1
+}
+
+find_power_led() {
+	local led
+	if [ -n "$POWER_LED_NAME" ] && [ -d "$SYS_LEDS/$POWER_LED_NAME" ]; then
+		printf '%s\n' "$SYS_LEDS/$POWER_LED_NAME"
+		return 0
+	fi
+	for led in "$SYS_LEDS"/*power* "$SYS_LEDS"/*status*; do
+		if [ -d "$led" ]; then
+			printf '%s\n' "$led"
+			return 0
+		fi
+	done
+	return 1
+}
+
+leds_off() {
+	[ "$MANAGE_LEDS" = "1" ] || return 0
+	[ -d "$SYS_LEDS" ] || return 0
+	mkdir -p "$STATE_DIR"
+	local pled="" pled_timer=0
+	if [ "$POWER_LED_HEARTBEAT" = "1" ]; then
+		pled="$(find_power_led 2>/dev/null)" || true
+		if [ -n "$pled" ] && grep -qw "timer" "$pled/trigger" 2>/dev/null; then
+			pled_timer=1
+		fi
+	fi
+
+	if [ ! -f "$LED_BAK" ]; then
+		: > "$LED_BAK"
+		local led name trig br dev lnk tx rx don doff pmask swmode
+		for led in "$SYS_LEDS"/*; do
+			[ -d "$led" ] || continue
+			name="$(basename "$led")"
+			trig="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$led/trigger" 2>/dev/null)"
+			br="$(cat "$led/brightness" 2>/dev/null)"
+			dev="$(cat "$led/device_name" 2>/dev/null)"
+			lnk="$(cat "$led/link" 2>/dev/null)"
+			tx="$(cat "$led/tx" 2>/dev/null)"
+			rx="$(cat "$led/rx" 2>/dev/null)"
+			don="$(cat "$led/delay_on" 2>/dev/null)"
+			doff="$(cat "$led/delay_off" 2>/dev/null)"
+			pmask="$(cat "$led/port_mask" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr -d '|')"
+			swmode="$(cat "$led/mode" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr -d '|')"
+			printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+				"$name" "${trig:-none}" "${br:-0}" "$dev" "$lnk" "$tx" "$rx" "$don" "$doff" "$pmask" "$swmode" >> "$LED_BAK"
+			if [ "$pled_timer" = "1" ] && [ "$led" = "$pled" ]; then
+				continue
+			fi
+			echo none > "$led/trigger" 2>/dev/null || true
+			echo 0 > "$led/brightness" 2>/dev/null || true
+		done
+	fi
+
+	if [ "$pled_timer" = "1" ]; then
+		echo timer > "$pled/trigger" 2>/dev/null || true
+		[ -w "$pled/delay_on" ] && echo 80 > "$pled/delay_on" 2>/dev/null || true
+		[ -w "$pled/delay_off" ] && echo 4920 > "$pled/delay_off" 2>/dev/null || true
+	fi
+}
+
+leds_restore() {
+	[ -f "$LED_BAK" ] || return 0
+	# Run /etc/init.d/led restart before applying LED_BAK so switch0 defaults without option mode do not wipe saved mode/port_mask
+	if [ -x "$LED_INIT" ]; then
+		"$LED_INIT" restart >/dev/null 2>&1 || true
+	fi
+	local name trig cur_trig br dev lnk tx rx don doff pmask swmode led
+	while IFS='|' read -r name trig br dev lnk tx rx don doff pmask swmode; do
+		led="$SYS_LEDS/$name"
+		[ -d "$led" ] || continue
+		cur_trig="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$led/trigger" 2>/dev/null)"
+		if [ "$cur_trig" != "${trig:-none}" ]; then
+			echo "${trig:-none}" > "$led/trigger" 2>/dev/null || true
+		fi
+		if [ "$trig" = "netdev" ]; then
+			[ -n "$dev" ] && echo "$dev" > "$led/device_name" 2>/dev/null || true
+			[ -n "$lnk" ] && echo "$lnk" > "$led/link" 2>/dev/null || true
+			[ -n "$tx" ] && echo "$tx" > "$led/tx" 2>/dev/null || true
+			[ -n "$rx" ] && echo "$rx" > "$led/rx" 2>/dev/null || true
+		elif [ "$trig" = "switch0" ]; then
+			[ -n "$pmask" ] && [ -w "$led/port_mask" ] && echo "$pmask" > "$led/port_mask" 2>/dev/null || true
+			[ -n "$swmode" ] && [ -w "$led/mode" ] && echo "$swmode" > "$led/mode" 2>/dev/null || true
+		elif [ "$trig" = "timer" ]; then
+			[ -n "$don" ] && echo "$don" > "$led/delay_on" 2>/dev/null || true
+			[ -n "$doff" ] && echo "$doff" > "$led/delay_off" 2>/dev/null || true
+		elif [ "$trig" = "none" ]; then
+			echo "${br:-0}" > "$led/brightness" 2>/dev/null || true
+		fi
+	done < "$LED_BAK"
+	rm -f "$LED_BAK"
+}
+
+_extract_uci_wan_ifaces() {
+	local list="wan wan6 wwan wwan6" fw_nets="" n
+	if command -v uci >/dev/null 2>&1; then
+		fw_nets="$(uci show firewall 2>/dev/null | awk '
+			{
+				eq = index($0, "=")
+				if (eq <= 1) next
+				lhs = substr($0, 1, eq - 1)
+				val = substr($0, eq + 1)
+				gsub(/\x27|"/, "", val)
+				rest = lhs
+				sub(/^firewall\./, "", rest)
+				dot = index(rest, ".")
+				if (dot == 0) next
+				sec = substr(rest, 1, dot - 1)
+				key = substr(rest, dot + 1)
+				if (key == "name") zname[sec] = tolower(val)
+				else if (key == "network") znets[sec] = znets[sec] " " val
+			}
+			END {
+				for (s in zname) {
+					if (zname[s] ~ /^wan/) {
+						m = split(znets[s], arr, /[[:space:]]+/)
+						for (i = 1; i <= m; i++) {
+							if (arr[i] != "") print arr[i]
+						}
+					}
+				}
+			}
+		')"
+		for n in $fw_nets; do
+			is_valid_name "$n" && list="$(append_unique_word "$list" "$n")"
+		done
+	fi
+	printf '%s\n' "$list"
+}
+
+_add_sysfs_upstream_tree() {
+	local dev="$1" lan_brs="$2" depth="${3:-0}"
+	local base d low brp is_lan_br=0
+	[ -n "$dev" ] && [ "$depth" -le 4 ] || return 0
+	is_valid_name "$dev" || return 0
+	case "$dev" in
+		@*|lo) return 0 ;;
+	esac
+	case " $AUTO_PROTECTED_PORTS " in
+		*" $dev "*) return 0 ;;
+	esac
+	AUTO_PROTECTED_PORTS="$(append_unique_word "$AUTO_PROTECTED_PORTS" "$dev")"
+
+	case " $lan_brs " in
+		*" $dev "*) is_lan_br=1 ;;
+	esac
+
+	case "$dev" in
+		*@*)
+			_add_sysfs_upstream_tree "${dev%%@*}" "$lan_brs" $((depth + 1))
+			_add_sysfs_upstream_tree "${dev#*@}" "$lan_brs" $((depth + 1))
+			;;
+	esac
+	case "$dev" in
+		*.*)
+			base="${dev%%.*}"
+			case " $lan_brs " in
+				*" $base "*) ;;
+				*) _add_sysfs_upstream_tree "$base" "$lan_brs" $((depth + 1)) ;;
+			esac
+			;;
+	esac
+	if [ -d "$SYS_NET/$dev" ]; then
+		for d in "$SYS_NET/$dev"/lower_*; do
+			[ -e "$d" ] || [ -L "$d" ] || continue
+			low="$(basename "$d")"
+			low="${low#lower_}"
+			case " $lan_brs " in
+				*" $low "*) ;;
+				*) _add_sysfs_upstream_tree "$low" "$lan_brs" $((depth + 1)) ;;
+			esac
+		done
+		if [ "$is_lan_br" = "0" ] && [ -d "$SYS_NET/$dev/brif" ]; then
+			for d in "$SYS_NET/$dev/brif"/*; do
+				[ -e "$d" ] || [ -L "$d" ] || continue
+				brp="$(basename "$d")"
+				_add_sysfs_upstream_tree "$brp" "$lan_brs" $((depth + 1))
+			done
+		fi
+	fi
+}
+
+refresh_auto_protected_ports() {
+	local up_ifaces seed_devs="" lan_brs="br-lan" resolved=""
+	local rt_devs dump_json d keys k if_name dev l3_dev is_upst rkeys rk r_target r_mask
+
+	AUTO_PROTECTED_PORTS=""
+	up_ifaces="$(_extract_uci_wan_ifaces)"
+
+	if command -v ip >/dev/null 2>&1; then
+		rt_devs="$({ ip -4 route show default 2>/dev/null; ip -6 route show default 2>/dev/null; } | awk '
+			{ for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }
+		')"
+		for d in $rt_devs; do
+			is_valid_name "$d" && seed_devs="$(append_unique_word "$seed_devs" "$d")"
+		done
+	fi
+
+	if [ -r "$JSHN_SH" ] && command -v ubus >/dev/null 2>&1; then
+		dump_json="$(ubus call network.interface dump 2>/dev/null || true)"
+		if [ -n "$dump_json" ]; then
+			json_init
+			json_load "$dump_json" 2>/dev/null || dump_json=""
+		fi
+		if [ -n "$dump_json" ] && json_select interface 2>/dev/null; then
+			json_get_keys keys
+			for k in $keys; do
+				json_select "$k" 2>/dev/null || continue
+				if_name=""; dev=""; l3_dev=""; is_upst=0
+				json_get_var if_name interface
+				json_get_var dev device
+				json_get_var l3_dev l3_device
+				case " $up_ifaces " in
+					*" $if_name "*) is_upst=1 ;;
+				esac
+				case "$if_name" in
+					wan*|wwan*) is_upst=1 ;;
+				esac
+				if [ "$is_upst" = "0" ] && json_select route 2>/dev/null; then
+					json_get_keys rkeys
+					for rk in $rkeys; do
+						json_select "$rk" 2>/dev/null || continue
+						r_target=""; r_mask=""
+						json_get_var r_target target
+						json_get_var r_mask mask
+						if { [ "$r_target" = "0.0.0.0" ] || [ "$r_target" = "::" ]; } && [ "$r_mask" = "0" ]; then
+							is_upst=1
+						fi
+						json_select ..
+						[ "$is_upst" = "1" ] && break
+					done
+					json_select ..
+				fi
+				if [ "$is_upst" = "1" ]; then
+					[ -n "$dev" ] && is_valid_name "$dev" && seed_devs="$(append_unique_word "$seed_devs" "$dev")"
+					[ -n "$l3_dev" ] && is_valid_name "$l3_dev" && seed_devs="$(append_unique_word "$seed_devs" "$l3_dev")"
+				fi
+				json_select ..
+			done
+			json_select ..
+		fi
+	fi
+
+	if command -v uci >/dev/null 2>&1; then
+		resolved="$(uci show network 2>/dev/null | awk -v up_ifaces="$up_ifaces" -v seed_devs="$seed_devs" '
+			BEGIN {
+				n = split(up_ifaces, uarr, /[[:space:]]+/)
+				for (i = 1; i <= n; i++) if (uarr[i] != "") up[uarr[i]] = 1
+				n = split(seed_devs, sarr, /[[:space:]]+/)
+				for (i = 1; i <= n; i++) if (sarr[i] != "") devs[sarr[i]] = 1
+				lan_br["br-lan"] = 1
+			}
+			{
+				eq = index($0, "=")
+				if (eq <= 1) next
+				lhs = substr($0, 1, eq - 1)
+				val = substr($0, eq + 1)
+				gsub(/\x27|"/, "", val)
+				rest = lhs
+				sub(/^network\./, "", rest)
+				dot = index(rest, ".")
+				if (dot == 0) {
+					sec_type[rest] = val
+					next
+				}
+				sec = substr(rest, 1, dot - 1)
+				key = substr(rest, dot + 1)
+				if (key == "device") {
+					if_dev[sec] = if_dev[sec] " " val
+					bv_dev[sec] = val
+				} else if (key == "ifname") {
+					if_ifn[sec] = if_ifn[sec] " " val
+					dev_ifn[sec] = dev_ifn[sec] " " val
+				} else if (key == "name") {
+					dev_name[sec] = val
+				} else if (key == "ports") {
+					dev_ports[sec] = dev_ports[sec] " " val
+					bv_ports[sec] = bv_ports[sec] " " val
+				} else if (key == "vlan") {
+					bv_vlan[sec] = val
+				}
+			}
+			END {
+				for (s in sec_type) {
+					if (sec_type[s] == "interface" && s == "lan") {
+						n = split(if_dev[s] " " if_ifn[s], larr, /[[:space:]]+/)
+						for (i = 1; i <= n; i++) {
+							ld = larr[i]
+							if (ld != "") {
+								lan_br[ld] = 1
+								sub(/\..*$/, "", ld)
+								if (ld != "") lan_br[ld] = 1
+							}
+						}
+					} else if (sec_type[s] == "device" && dev_name[s] != "") {
+						by_devname[dev_name[s]] = s
+					} else if (sec_type[s] == "bridge-vlan" && bv_dev[s] != "" && bv_vlan[s] != "") {
+						bk = bv_dev[s] "|" bv_vlan[s]
+						bv_map[bk] = bv_map[bk] " " bv_ports[s]
+					} else if (sec_type[s] == "interface" && (s ~ /^wan/ || s ~ /^wwan/)) {
+						up[s] = 1
+					}
+				}
+				for (hop = 0; hop < 4; hop++) {
+					changed = 0
+					for (u in up) {
+						n = split(if_dev[u] " " if_ifn[u], arr, /[[:space:]]+/)
+						for (i = 1; i <= n; i++) {
+							t = arr[i]
+							if (t == "") continue
+							if (substr(t, 1, 1) == "@") {
+								al = substr(t, 2)
+								if (al != "" && !(al in up)) {
+									up[al] = 1
+									changed = 1
+								}
+							} else if (!(t in devs)) {
+								devs[t] = 1
+							}
+						}
+					}
+					if (!changed) break
+				}
+				for (hop = 0; hop < 4; hop++) {
+					changed = 0
+					cur_n = 0
+					for (d in devs) cur[++cur_n] = d
+					for (i = 1; i <= cur_n; i++) {
+						d = cur[i]
+						dotp = index(d, ".")
+						if (dotp > 1) {
+							br_base = substr(d, 1, dotp - 1)
+							v = substr(d, dotp + 1)
+							if ((br_base "|" v) in bv_map) {
+								m = split(bv_map[br_base "|" v], parr, /[[:space:]]+/)
+								for (j = 1; j <= m; j++) {
+									p = parr[j]
+									sub(/:.*$/, "", p)
+									if (p != "" && !(p in devs)) {
+										devs[p] = 1
+										changed = 1
+									}
+								}
+							} else if (!(br_base in lan_br) && !(br_base in devs)) {
+								devs[br_base] = 1
+								changed = 1
+							}
+						}
+						if (d in by_devname) {
+							ds = by_devname[d]
+							if (dev_ifn[ds] != "") {
+								m = split(dev_ifn[ds], iarr, /[[:space:]]+/)
+								for (j = 1; j <= m; j++) {
+									if (iarr[j] != "" && !(iarr[j] in devs)) {
+										devs[iarr[j]] = 1
+										changed = 1
+									}
+								}
+							}
+							if (!(d in lan_br) && dev_ports[ds] != "") {
+								m = split(dev_ports[ds], parr, /[[:space:]]+/)
+								for (j = 1; j <= m; j++) {
+									p = parr[j]
+									sub(/:.*$/, "", p)
+									if (p != "" && !(p in devs)) {
+										devs[p] = 1
+										changed = 1
+									}
+								}
+							}
+						}
+					}
+					if (!changed) break
+				}
+				out_lan = ""
+				for (lb in lan_br) out_lan = (out_lan == "" ? lb : out_lan " " lb)
+				out_dev = ""
+				for (dv in devs) out_dev = (out_dev == "" ? dv : out_dev " " dv)
+				printf "%s|%s\n", out_lan, out_dev
+			}
+		')"
+		if [ -n "$resolved" ]; then
+			lan_brs="${resolved%%|*}"
+			[ -z "$lan_brs" ] && lan_brs="br-lan"
+			seed_devs="${resolved#*|}"
+		fi
+	fi
+
+	for d in $seed_devs; do
+		_add_sysfs_upstream_tree "$d" "$lan_brs" 0
+	done
+}
+
+is_port_protected() {
+	local ifn="$1"
+	case " $PROTECTED_PORTS $AUTO_PROTECTED_PORTS $CANARY_NET_IFACES " in
+		*" $ifn "*) return 0 ;;
+	esac
+	case "$ifn" in
+		lo|br-*|wlan*|phy*|pppoe-*|ifb*|tun*|wg*) return 0 ;;
+	esac
+	# Never touch eth0 when swconfig is active (CPU switch port)
+	if [ "$ifn" = "eth0" ] && command -v swconfig >/dev/null 2>&1; then
+		return 0
+	fi
+	return 1
+}
+
+ports_downshift() {
+	[ "$DOWNSHIFT_2500M" = "1" ] || return 0
+	command -v ethtool >/dev/null 2>&1 || return 0
+	[ -f "$PORTS_BAK" ] && return 0
+	refresh_auto_protected_ports
+
+	local d ifn spd car
+	: > "$PORTS_BAK"
+	for d in "$SYS_NET"/*; do
+		[ -d "$d" ] || continue
+		ifn="$(basename "$d")"
+		is_port_protected "$ifn" && continue
+		[ -e "$d/device" ] || continue
+		car="$(cat "$d/carrier" 2>/dev/null)"
+		[ "$car" = "1" ] || continue
+		spd="$(cat "$d/speed" 2>/dev/null)"
+		is_uint "$spd" || continue
+		if [ "$spd" -ge 2500 ] || { [ "$spd" -eq 1000 ] && [ "$DOWNSHIFT_SPEED" -eq 100 ]; }; then
+			if ethtool -s "$ifn" speed "$DOWNSHIFT_SPEED" duplex full autoneg on >/dev/null 2>&1; then
+				printf '%s|%s\n' "$ifn" "$spd" >> "$PORTS_BAK"
+			fi
+		fi
+	done
+	[ -s "$PORTS_BAK" ] || rm -f "$PORTS_BAK"
+}
+
+ports_restore() {
+	[ -f "$PORTS_BAK" ] || return 0
+	if command -v ethtool >/dev/null 2>&1; then
+		local ifn spd
+		while IFS='|' read -r ifn spd; do
+			[ -n "$ifn" ] && [ -d "$SYS_NET/$ifn" ] || continue
+			if is_uint "$spd"; then
+				ethtool -s "$ifn" speed "$spd" duplex full autoneg on >/dev/null 2>&1 || \
+					ethtool -s "$ifn" autoneg on >/dev/null 2>&1 || true
+			else
+				ethtool -s "$ifn" autoneg on >/dev/null 2>&1 || true
+			fi
+		done < "$PORTS_BAK"
+	fi
+	rm -f "$PORTS_BAK"
+}
+
+cpufreq_owl() {
+	[ "$MANAGE_CPUFREQ" = "1" ] || return 0
+	[ -d "$SYS_CPUFREQ" ] || return 0
+	[ -f "$CPUFREQ_BAK" ] && return 0
+
+	local pol drv avail cur target
+	: > "$CPUFREQ_BAK"
+	for pol in "$SYS_CPUFREQ"/policy*; do
+		[ -d "$pol" ] || continue
+		drv="$(cat "$pol/scaling_driver" 2>/dev/null)"
+		[ "$drv" = "intel_pstate" ] && continue
+		cur="$(cat "$pol/scaling_governor" 2>/dev/null)"
+		avail="$(cat "$pol/scaling_available_governors" 2>/dev/null)"
+		target=""
+		case " $avail " in
+			*" schedutil "*) target="schedutil" ;;
+			*" ondemand "*)  target="ondemand" ;;
+		esac
+		if [ -n "$target" ] && [ "$cur" != "$target" ]; then
+			printf '%s|%s\n' "$pol" "$cur" >> "$CPUFREQ_BAK"
+			echo "$target" > "$pol/scaling_governor" 2>/dev/null || true
+		fi
+	done
+	[ -s "$CPUFREQ_BAK" ] || rm -f "$CPUFREQ_BAK"
+}
+
+cpufreq_restore() {
+	[ -f "$CPUFREQ_BAK" ] || return 0
+	local pol gov
+	while IFS='|' read -r pol gov; do
+		[ -d "$pol" ] && [ -n "$gov" ] && echo "$gov" > "$pol/scaling_governor" 2>/dev/null || true
+	done < "$CPUFREQ_BAK"
+	rm -f "$CPUFREQ_BAK"
+}
+
+apply_owl_stage1() {
+	acquire_lock || return 1
+	local already=0
+	[ -f "$LED_BAK" ] || [ -f "$PORTS_BAK" ] || [ -f "$CPUFREQ_BAK" ] && already=1
+	leds_off
+	ports_downshift
+	cpufreq_owl
+	if [ "$already" = "0" ] && [ -x "$HOOK_DIR/owl-on.sh" ]; then
+		"$HOOK_DIR/owl-on.sh" >/dev/null 2>&1 || true
+	fi
+	printf '%s\n' "OWL_STAGE1" > "$STATE_FILE"
+	[ "$already" = "0" ] && log_info "Entered Owl Stage 1 (LEDs/cpufreq/hooks)"
+	release_lock
+	return 0
+}
+
+apply_owl_stage2() {
+	local radios r
+	radios="$(get_owl_radios)"
+	[ -n "$radios" ] || return 0
+
+	acquire_lock || return 1
+	mkdir -p "$STATE_DIR"
+	for r in $radios; do
+		if is_radio_up "$r"; then
+			if [ ! -f "$RADIOS_DOWN_FILE" ] || ! grep -qx "$r" "$RADIOS_DOWN_FILE" 2>/dev/null; then
+				printf '%s\n' "$r" >> "$RADIOS_DOWN_FILE"
+			fi
+			ubus call network.wireless down "{\"device\":\"$r\"}" >/dev/null 2>&1 || true
+			log_info "Disabled 5/6 GHz radio '$r' (Owl Stage 2)"
+		fi
+	done
+	[ -s "$RADIOS_DOWN_FILE" ] && printf '%s\n' "OWL_STAGE2" > "$STATE_FILE"
+	release_lock
+	return 0
+}
+
+reconcile_stage2_radios() {
+	[ -f "$RADIOS_DOWN_FILE" ] || return 0
+	local r
+	while IFS= read -r r; do
+		[ -n "$r" ] || continue
+		if is_radio_up "$r"; then
+			log_dbg "Re-applying wireless down to '$r' after external reload"
+			ubus call network.wireless down "{\"device\":\"$r\"}" >/dev/null 2>&1 || true
+		fi
+	done < "$RADIOS_DOWN_FILE"
+}
+
+wait_for_radios_netdevs() {
+	local radios="$1" i=0 r ifn ready
+	while [ "$i" -lt 8 ]; do
+		ready=1
+		for r in $radios; do
+			if ! is_radio_up "$r"; then
+				ready=0
+				break
+			fi
+			for ifn in $(get_radio_ifnames "$r"); do
+				if [ ! -d "$SYS_NET/$ifn" ]; then
+					ready=0
+					break 2
+				fi
+			done
+		done
+		[ "$ready" = "1" ] && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 0
+}
+
+has_active_owl_state() {
+	[ -f "$RADIOS_DOWN_FILE" ] || [ -f "$LED_BAK" ] || [ -f "$PORTS_BAK" ] || [ -f "$CPUFREQ_BAK" ] || [ -f "$STATE_DIR/hooks_stopped_svcs" ]
+}
+
+restore_normal() {
+	local reset_ovr="${1:-0}"
+	local radios="" r had_owl=0
+
+	acquire_lock || return 1
+	has_active_owl_state && had_owl=1
+
+	if [ -f "$RADIOS_DOWN_FILE" ]; then
+		while IFS= read -r r; do
+			[ -n "$r" ] || continue
+			is_uci_radio_disabled "$r" && continue
+			ubus call network.wireless up "{\"device\":\"$r\"}" >/dev/null 2>&1 || true
+			radios="$radios $r"
+		done < "$RADIOS_DOWN_FILE"
+		rm -f "$RADIOS_DOWN_FILE"
+		[ -n "$radios" ] && wait_for_radios_netdevs "$radios"
+	fi
+
+	ports_restore
+	cpufreq_restore
+	if [ "$had_owl" = "1" ] && [ -x "$HOOK_DIR/owl-off.sh" ]; then
+		"$HOOK_DIR/owl-off.sh" >/dev/null 2>&1 || true
+	fi
+	leds_restore
+	rm -f "$IFSTATS_FILE"
+	printf '%s\n' "NORMAL" > "$STATE_FILE"
+	[ "$reset_ovr" = "1" ] && printf '%s\n' "AUTO" > "$OVR_FILE"
+	[ "$had_owl" = "1" ] && log_info "Restored normal router state"
+	release_lock
+	return 0
+}
+
+on_stop() {
+	STOP_REQ=1
+	[ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true
+}
+
+on_wake() {
+	WAKE_REQ=1
+	[ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true
+}
+
+run_daemon() {
+	local outage_cnt=0 recovery_cnt=0 idle_sec=0 stage=0
+	local now_up prev_up dt ovr radios stats valid cknown clients kbps idle_limit
+
+	load_config || true
+	if [ "$ENABLED" != "1" ]; then
+		log_info "Service disabled in UCI (enabled != 1); exiting"
+		return 0
+	fi
+
+	mkdir -p "$STATE_DIR"
+	printf '%s\n' "$$" > "$PID_FILE"
+	if has_active_owl_state; then
+		[ -s "$RADIOS_DOWN_FILE" ] && printf '%s\n' "OWL_STAGE2" > "$STATE_FILE" || printf '%s\n' "OWL_STAGE1" > "$STATE_FILE"
+	else
+		printf '%s\n' "NORMAL" > "$STATE_FILE"
+	fi
+	[ -f "$OVR_FILE" ] || printf '%s\n' "AUTO" > "$OVR_FILE"
+
+	trap on_stop INT TERM
+	trap on_wake USR1
+
+	prev_up="$(uptime_sec)"
+	log_info "Started owld v$VERSION (profile=$PROFILE, poll=${POLL_INTERVAL}s)"
+
+	while [ "$STOP_REQ" = "0" ]; do
+		WAKE_REQ=0
+		now_up="$(uptime_sec)"
+		dt=$((now_up - prev_up))
+		[ "$dt" -lt 0 ] && dt=0
+		prev_up="$now_up"
+
+		ovr="$(cat "$OVR_FILE" 2>/dev/null || echo AUTO)"
+		case "$ovr" in
+			FORCE_NORMAL)
+				outage_cnt=0
+				idle_sec=0
+				if [ "$stage" -gt 0 ] || has_active_owl_state; then
+					restore_normal 0
+				fi
+				stage=0
+				;;
+			FORCE_OWL)
+				recovery_cnt=0
+				if [ "$stage" -lt 1 ]; then
+					apply_owl_stage1
+					stage=1
+				fi
+				if [ "$stage" -lt 2 ]; then
+					apply_owl_stage2
+					[ -s "$RADIOS_DOWN_FILE" ] && stage=2
+				else
+					reconcile_stage2_radios
+				fi
+				;;
+			*)
+				if check_grid_online; then
+					outage_cnt=0
+					idle_sec=0
+					recovery_cnt=$((recovery_cnt + 1))
+					if { [ "$stage" -gt 0 ] || has_active_owl_state; } && [ "$recovery_cnt" -ge "$RECOVERY_CYCLES" ]; then
+						restore_normal 0
+						stage=0
+					fi
+				else
+					recovery_cnt=0
+					outage_cnt=$((outage_cnt + 1))
+					if [ "$outage_cnt" -ge "$OUTAGE_CYCLES" ]; then
+						if [ "$stage" -lt 1 ]; then
+							apply_owl_stage1
+							stage=1
+						fi
+						case "$PROFILE" in
+							comfort)
+								;;
+							aggressive)
+								if [ "$stage" -lt 2 ]; then
+									[ -s "$RADIOS_DOWN_FILE" ] && stage=2
+									[ "$stage" -lt 2 ] && apply_owl_stage2
+									[ -s "$RADIOS_DOWN_FILE" ] && stage=2
+								fi
+								[ "$stage" -ge 2 ] && reconcile_stage2_radios
+								;;
+							smart)
+								if [ "$stage" -lt 2 ] && [ -s "$RADIOS_DOWN_FILE" ]; then
+									stage=2
+									reconcile_stage2_radios
+								elif [ "$stage" -lt 2 ]; then
+									radios="$(get_owl_radios)"
+									if [ -n "$radios" ]; then
+										stats="$(measure_radios_traffic "$radios" "$dt")"
+										set -- $stats
+										valid="${1:-0}"; cknown="${2:-0}"; clients="${3:-0}"; kbps="${4:-0}"
+										log_dbg "5/6G stats: valid=$valid cknown=$cknown clients=$clients kbps=$kbps idle=${idle_sec}s"
+										if [ "$valid" = "1" ]; then
+											if { [ "$cknown" = "1" ] && [ "$clients" -eq 0 ]; } || [ "$kbps" -lt "$TRAFFIC_THRESHOLD_KBPS" ]; then
+												idle_sec=$((idle_sec + dt))
+												idle_limit=$((IDLE_MINUTES * 60))
+												if [ "$idle_sec" -ge "$idle_limit" ]; then
+													apply_owl_stage2
+													[ -s "$RADIOS_DOWN_FILE" ] && stage=2
+												fi
+											else
+												idle_sec=0
+											fi
+										fi
+									fi
+								else
+									reconcile_stage2_radios
+								fi
+								;;
+						esac
+					fi
+				fi
+				;;
+		esac
+
+		[ "$STOP_REQ" = "1" ] && break
+		[ "$WAKE_REQ" = "1" ] && continue
+
+		sleep "$POLL_INTERVAL" &
+		SLEEP_PID=$!
+		wait "$SLEEP_PID" 2>/dev/null || true
+		SLEEP_PID=""
+	done
+
+	restore_normal 1
+	[ "$(cat "$PID_FILE" 2>/dev/null)" = "$$" ] && rm -f "$PID_FILE"
+	log_info "Stopped owld cleanly"
+	return 0
+}
+
+cmd_status() {
+	load_config || true
+	local st ovr pid radios_owl
+	st="$(cat "$STATE_FILE" 2>/dev/null || echo NORMAL)"
+	ovr="$(cat "$OVR_FILE" 2>/dev/null || echo AUTO)"
+	pid="$(cat "$PID_FILE" 2>/dev/null || echo none)"
+	radios_owl="$(get_owl_radios 2>/dev/null | tr '\n' ' ')"
+	printf 'version=%s\n' "$VERSION"
+	printf 'enabled=%s profile=%s\n' "$ENABLED" "$PROFILE"
+	printf 'state=%s override=%s pid=%s\n' "$st" "$ovr" "$pid"
+	printf 'owl_radios=%s\n' "${radios_owl:-none}"
+	printf 'canary_ips=%s\n' "${CANARY_IPS:-none}"
+	printf 'canary_macs=%s\n' "${CANARY_MACS:-none}"
+	printf 'canary_sw_ports=%s\n' "${CANARY_SW_PORTS:-none}"
+	printf 'canary_net_ifaces=%s\n' "${CANARY_NET_IFACES:-none}"
+	printf 'protected_ports=%s\n' "${PROTECTED_PORTS:-none}"
+	printf 'auto_protected_ports=%s\n' "${AUTO_PROTECTED_PORTS:-none}"
+	if [ -f "$RADIOS_DOWN_FILE" ]; then
+		printf 'radios_down=%s\n' "$(tr '\n' ' ' < "$RADIOS_DOWN_FILE")"
+	else
+		printf 'radios_down=none\n'
+	fi
+	printf 'leds_bak=%s\n' "$([ -f "$LED_BAK" ] && echo present || echo absent)"
+}
+
+cmd_check_config() {
+	load_config || { echo "ERROR: Failed to load UCI config"; return 1; }
+	local det=0
+	[ -n "$CANARY_IPS" ] && det=$((det + 1))
+	[ -n "$CANARY_MACS" ] && det=$((det + 1))
+	[ -n "$CANARY_SW_PORTS" ] && det=$((det + 1))
+	[ -n "$CANARY_NET_IFACES" ] && det=$((det + 1))
+	[ -n "$NUT_UPS" ] && det=$((det + 1))
+	[ -n "$HWMON_VOLT_FILE" ] && [ "$HWMON_MIN_MV" -gt 0 ] && det=$((det + 1))
+	echo "profile=$PROFILE enabled=$ENABLED detectors=$det owl_radios='$(get_owl_radios | tr '\n' ' ')'"
+	if [ "$det" -eq 0 ]; then
+		echo "WARN: No outage detectors configured"
+		return 2
+	fi
+	return 0
+}
+
+cmd_test_owl() {
+	load_config || true
+	log_info "Running manual --test-owl"
+	apply_owl_stage1
+	apply_owl_stage2
+	cmd_status
+}
+
+case "${1:---daemon}" in
+	--daemon)
+		run_daemon
+		;;
+	--restore)
+		load_config || true
+		rm -f "$DEADMAN_FILE" 2>/dev/null || true
+		restore_normal 1
+		;;
+	--test-owl)
+		cmd_test_owl
+		;;
+	--status)
+		cmd_status
+		;;
+	--check-config)
+		cmd_check_config
+		;;
+	--version)
+		printf '%s\n' "$VERSION"
+		;;
+	*)
+		echo "Usage: $0 [--daemon|--restore|--test-owl|--status|--check-config|--version]" >&2
+		exit 1
+		;;
+esac
