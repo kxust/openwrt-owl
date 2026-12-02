@@ -59,21 +59,21 @@ Inspect the output carefully:
        - **Default plan behavior (no extra prompt):** Assume Static DHCP (`MAC -> IP`) will be pinned in `/etc/config/dhcp` for any selected canary currently showing `static_dhcp=no` (storing both `canary_ip` and `canary_mac` in `/etc/config/owl`), and list those exact `MAC -> IP` reservations in the Step 4 approval table so the user can review or opt out before any `/etc/config/dhcp` write happens.
      - Re-run `sh "<skill-dir>/scripts/probe_router.sh" [--askpass] root@<router-ip> <chosen_ips_or_macs...>` to confirm live ICMP `ping` succeeds (`OK_SAFE_CANARY`).
 
-   - **Question 2 of N — 5/6 GHz Wi-Fi Behavior & Power-Saving Profile (`profile`, activates after ~90 s blackout confirmation):**
+   - **Question 2 of N — 5/6 GHz Wi-Fi Behavior & Power-Saving Profile (`profile`, activates after recommended `30 s × 3` = ~`90 s` blackout confirmation; `recovery_cycles='1'` = ~`30 s` return):**
      Let the user choose explicitly whether and when 5/6 GHz Wi-Fi turns off during a blackout:
-     - `smart` **(Recommended) — Turn 5/6 GHz off when idle:** LEDs off immediately; disables 5/6 GHz Wi-Fi after `4` min idle (`0` clients or `< 500 kbps`; user may customize `idle_minutes` / `traffic_threshold_kbps`).
-     - `aggressive` — **Always turn 5/6 GHz off during blackout:** turns LEDs and 5/6 GHz Wi-Fi off immediately upon ~90 s blackout confirmation (maximum savings; all clients use 2.4 GHz).
+     - `aggressive` **(Recommended) — Always turn 5/6 GHz off during blackout:** turns LEDs and 5/6 GHz Wi-Fi off immediately upon ~90 s blackout confirmation (maximum savings; all clients use 2.4 GHz).
+     - `smart` — **Turn 5/6 GHz off when idle:** LEDs off immediately; disables 5/6 GHz Wi-Fi after `4` min idle (`0` clients or `< 500 kbps`; user may customize `idle_minutes` / `traffic_threshold_kbps`).
      - `comfort` — **Never turn 5/6 GHz off:** turns LEDs off only (keeps 5/6 GHz running throughout the blackout).
-     *(Include any 2.4 vs 5/6 GHz SSID-mismatch warning right alongside this question so the user can choose `smart`, `aggressive`, or `comfort` knowingly; always respect the user's explicit choice even if SSIDs differ.)*
+     *(Include any 2.4 vs 5/6 GHz SSID-mismatch warning right alongside this question so the user can choose `aggressive`, `smart`, or `comfort` knowingly; always respect the user's explicit choice even if SSIDs differ.)*
 
    - **Question 3 of N — LED Behavior (`manage_leds` / `power_led_heartbeat`):**
-     - Turn all LEDs off during blackout (`manage_leds='1'`, `power_led_heartbeat='0'`) **(Default)**.
-     - Blink power/status LED every 5 s (`80 ms` on / `4920 ms` off) while turning other LEDs off (`manage_leds='1'`, `power_led_heartbeat='1'`).
+     - Blink power/status LED every 5 s (`80 ms` on / `4920 ms` off) while turning other LEDs off (`manage_leds='1'`, `power_led_heartbeat='1'`) **(Recommended)**.
+     - Turn all LEDs off during blackout (`manage_leds='1'`, `power_led_heartbeat='0'`).
      - Leave LEDs untouched (`manage_leds='0'`).
 
    - **Question 4 of N — Physical Mode-Toggle Button (`--button`):**
-     - `wps` / `rfkill` / `both` (offer only buttons detected in `[LEDS_AND_BUTTONS]`): short press (`<= 3 s`) toggles Normal <-> Low-Power (`FORCE_NORMAL` / `FORCE_OWL`) and holds until canary grid status flips (`ONLINE <-> OFFLINE`), then auto-resets to `AUTO`; long press (`> 3 s`) keeps stock behavior.
-     - `none` **(Recommended)**: do not modify router buttons.
+     - `wps` / `rfkill` / `both` **(Recommended when detected in `[LEDS_AND_BUTTONS]`)**: short press (`<= 3 s`) toggles Normal <-> Low-Power (`FORCE_NORMAL` / `FORCE_OWL`) and holds until canary grid status flips (`ONLINE <-> OFFLINE`), then auto-resets to `AUTO`; long press (`> 3 s`) keeps stock behavior.
+     - `none`: do not modify router buttons (fallback when no `wps`/`rfkill` button is present).
 
    - **Question 5 of 5 (Conditional — ONLY if detected in Step 1):**
      - **If ports >= 2500 Mbps & `ethtool_present=1` (confirmed by `ethtool_modes`):** Skip all WAN/reassigned WAN ports (`wan_ports` in `[SWITCH_AND_NET]`), canary ports, and `eth0` (`swconfig`), then ask for each remaining eligible port: *"Port `<port>` is at `<speed>` Mbps. Step down speed during blackout (~2 s drop; only `1000` or `100` Mbps modes available): `no (0)` / `1000 Mbps` (plan <= 1 Gbps) / `100 Mbps` (plan <= 100 Mbps)? Any extra ports that must not be touched (`protected_port`)?"*
