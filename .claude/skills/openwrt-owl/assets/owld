@@ -18,6 +18,7 @@ FUNCTIONS_SH="${OWL_FUNCTIONS_SH:-/lib/functions.sh}"
 LOCK_DIR="$STATE_DIR/.lock"
 PID_FILE="$STATE_DIR/daemon.pid"
 OVR_FILE="$STATE_DIR/override"
+OVR_GRID_FILE="$STATE_DIR/override_grid"
 LED_BAK="$STATE_DIR/leds.bak"
 RADIOS_DOWN_FILE="$STATE_DIR/radios_down"
 PORTS_BAK="$STATE_DIR/ports.bak"
@@ -1324,7 +1325,10 @@ restore_normal() {
 	leds_restore
 	rm -f "$IFSTATS_FILE"
 	printf '%s\n' "NORMAL" > "$STATE_FILE"
-	[ "$reset_ovr" = "1" ] && printf '%s\n' "AUTO" > "$OVR_FILE"
+	if [ "$reset_ovr" = "1" ]; then
+		printf '%s\n' "AUTO" > "$OVR_FILE"
+		rm -f "$OVR_GRID_FILE"
+	fi
 	[ "$had_owl" = "1" ] && log_info "Restored normal router state"
 	release_lock
 	return 0
@@ -1342,7 +1346,7 @@ on_wake() {
 
 run_daemon() {
 	local outage_cnt=0 recovery_cnt=0 idle_sec=0 stage=0
-	local now_up prev_up dt ovr radios stats valid cknown clients kbps idle_limit
+	local now_up prev_up dt ovr ovr_grid cur_grid grid_checked radios stats valid cknown clients kbps idle_limit
 
 	load_config || true
 	if [ "$ENABLED" != "1" ]; then
@@ -1373,17 +1377,17 @@ run_daemon() {
 		prev_up="$now_up"
 
 		ovr="$(cat "$OVR_FILE" 2>/dev/null || echo AUTO)"
-		case "$ovr" in
-			FORCE_NORMAL)
-				outage_cnt=0
+		grid_checked=0
+		cur_grid=""
+		if [ "$ovr" = "FORCE_NORMAL" ] || [ "$ovr" = "FORCE_OWL" ]; then
+			# Apply manual state immediately on button wake before polling canaries
+			if [ "$ovr" = "FORCE_NORMAL" ]; then
 				idle_sec=0
 				if [ "$stage" -gt 0 ] || has_active_owl_state; then
 					restore_normal 0
 				fi
 				stage=0
-				;;
-			FORCE_OWL)
-				recovery_cnt=0
+			else
 				if [ "$stage" -lt 1 ]; then
 					apply_owl_stage1
 					stage=1
@@ -1394,68 +1398,114 @@ run_daemon() {
 				else
 					reconcile_stage2_radios
 				fi
-				;;
-			*)
+			fi
+
+			if check_grid_online; then
+				cur_grid="ONLINE"
+			else
+				cur_grid="OFFLINE"
+			fi
+			grid_checked=1
+			[ "$WAKE_REQ" = "1" ] && continue
+
+			# Remember canary baseline when button was pressed; auto-release to AUTO once canaries flip
+			ovr_grid="$(cat "$OVR_GRID_FILE" 2>/dev/null || true)"
+			if [ -z "$ovr_grid" ]; then
+				printf '%s\n' "$cur_grid" > "$OVR_GRID_FILE"
+				outage_cnt=0
+				recovery_cnt=0
+			elif [ "$ovr_grid" = "ONLINE" ] && [ "$cur_grid" = "OFFLINE" ]; then
+				recovery_cnt=0
+				outage_cnt=$((outage_cnt + 1))
+				if [ "$outage_cnt" -ge "$OUTAGE_CYCLES" ]; then
+					printf '%s\n' "AUTO" > "$OVR_FILE"
+					rm -f "$OVR_GRID_FILE"
+					log_info "Canaries changed (ONLINE -> OFFLINE); releasing $ovr -> AUTO"
+					ovr="AUTO"
+				fi
+			elif [ "$ovr_grid" = "OFFLINE" ] && [ "$cur_grid" = "ONLINE" ]; then
+				outage_cnt=0
+				recovery_cnt=$((recovery_cnt + 1))
+				if [ "$recovery_cnt" -ge "$RECOVERY_CYCLES" ]; then
+					printf '%s\n' "AUTO" > "$OVR_FILE"
+					rm -f "$OVR_GRID_FILE"
+					log_info "Canaries changed (OFFLINE -> ONLINE); releasing $ovr -> AUTO"
+					ovr="AUTO"
+				fi
+			else
+				outage_cnt=0
+				recovery_cnt=0
+			fi
+		fi
+
+		if [ "$ovr" = "AUTO" ] || { [ "$ovr" != "FORCE_NORMAL" ] && [ "$ovr" != "FORCE_OWL" ]; }; then
+			if [ "$grid_checked" = "0" ]; then
 				if check_grid_online; then
-					outage_cnt=0
-					idle_sec=0
-					recovery_cnt=$((recovery_cnt + 1))
-					if { [ "$stage" -gt 0 ] || has_active_owl_state; } && [ "$recovery_cnt" -ge "$RECOVERY_CYCLES" ]; then
-						restore_normal 0
-						stage=0
-					fi
+					cur_grid="ONLINE"
 				else
-					recovery_cnt=0
-					outage_cnt=$((outage_cnt + 1))
-					if [ "$outage_cnt" -ge "$OUTAGE_CYCLES" ]; then
-						if [ "$stage" -lt 1 ]; then
-							apply_owl_stage1
-							stage=1
-						fi
-						case "$PROFILE" in
-							comfort)
-								;;
-							aggressive)
-								if [ "$stage" -lt 2 ]; then
-									[ -s "$RADIOS_DOWN_FILE" ] && stage=2
-									[ "$stage" -lt 2 ] && apply_owl_stage2
-									[ -s "$RADIOS_DOWN_FILE" ] && stage=2
-								fi
-								[ "$stage" -ge 2 ] && reconcile_stage2_radios
-								;;
-							smart)
-								if [ "$stage" -lt 2 ] && [ -s "$RADIOS_DOWN_FILE" ]; then
-									stage=2
-									reconcile_stage2_radios
-								elif [ "$stage" -lt 2 ]; then
-									radios="$(get_owl_radios)"
-									if [ -n "$radios" ]; then
-										stats="$(measure_radios_traffic "$radios" "$dt")"
-										set -- $stats
-										valid="${1:-0}"; cknown="${2:-0}"; clients="${3:-0}"; kbps="${4:-0}"
-										log_dbg "5/6G stats: valid=$valid cknown=$cknown clients=$clients kbps=$kbps idle=${idle_sec}s"
-										if [ "$valid" = "1" ]; then
-											if { [ "$cknown" = "1" ] && [ "$clients" -eq 0 ]; } || [ "$kbps" -lt "$TRAFFIC_THRESHOLD_KBPS" ]; then
-												idle_sec=$((idle_sec + dt))
-												idle_limit=$((IDLE_MINUTES * 60))
-												if [ "$idle_sec" -ge "$idle_limit" ]; then
-													apply_owl_stage2
-													[ -s "$RADIOS_DOWN_FILE" ] && stage=2
-												fi
-											else
-												idle_sec=0
+					cur_grid="OFFLINE"
+				fi
+				[ "$WAKE_REQ" = "1" ] && continue
+			fi
+			if [ "$cur_grid" = "ONLINE" ]; then
+				outage_cnt=0
+				idle_sec=0
+				[ "$grid_checked" = "0" ] && recovery_cnt=$((recovery_cnt + 1))
+				if { [ "$stage" -gt 0 ] || has_active_owl_state; } && [ "$recovery_cnt" -ge "$RECOVERY_CYCLES" ]; then
+					restore_normal 0
+					stage=0
+				fi
+			else
+				recovery_cnt=0
+				[ "$grid_checked" = "0" ] && outage_cnt=$((outage_cnt + 1))
+				if [ "$outage_cnt" -ge "$OUTAGE_CYCLES" ]; then
+					if [ "$stage" -lt 1 ]; then
+						apply_owl_stage1
+						stage=1
+					fi
+					case "$PROFILE" in
+						comfort)
+							;;
+						aggressive)
+							if [ "$stage" -lt 2 ]; then
+								[ -s "$RADIOS_DOWN_FILE" ] && stage=2
+								[ "$stage" -lt 2 ] && apply_owl_stage2
+								[ -s "$RADIOS_DOWN_FILE" ] && stage=2
+							fi
+							[ "$stage" -ge 2 ] && reconcile_stage2_radios
+							;;
+						smart)
+							if [ "$stage" -lt 2 ] && [ -s "$RADIOS_DOWN_FILE" ]; then
+								stage=2
+								reconcile_stage2_radios
+							elif [ "$stage" -lt 2 ]; then
+								radios="$(get_owl_radios)"
+								if [ -n "$radios" ]; then
+									stats="$(measure_radios_traffic "$radios" "$dt")"
+									set -- $stats
+									valid="${1:-0}"; cknown="${2:-0}"; clients="${3:-0}"; kbps="${4:-0}"
+									log_dbg "5/6G stats: valid=$valid cknown=$cknown clients=$clients kbps=$kbps idle=${idle_sec}s"
+									if [ "$valid" = "1" ]; then
+										if { [ "$cknown" = "1" ] && [ "$clients" -eq 0 ]; } || [ "$kbps" -lt "$TRAFFIC_THRESHOLD_KBPS" ]; then
+											idle_sec=$((idle_sec + dt))
+											idle_limit=$((IDLE_MINUTES * 60))
+											if [ "$idle_sec" -ge "$idle_limit" ]; then
+												apply_owl_stage2
+												[ -s "$RADIOS_DOWN_FILE" ] && stage=2
 											fi
+										else
+											idle_sec=0
 										fi
 									fi
-								else
-									reconcile_stage2_radios
 								fi
-								;;
-						esac
-					fi
+							else
+								reconcile_stage2_radios
+							fi
+							;;
+					esac
 				fi
-				;;
-		esac
+			fi
+		fi
 
 		[ "$STOP_REQ" = "1" ] && break
 		[ "$WAKE_REQ" = "1" ] && continue
@@ -1474,14 +1524,16 @@ run_daemon() {
 
 cmd_status() {
 	load_config || true
-	local st ovr pid radios_owl
+	local st ovr ovr_grid pid radios_owl
 	st="$(cat "$STATE_FILE" 2>/dev/null || echo NORMAL)"
 	ovr="$(cat "$OVR_FILE" 2>/dev/null || echo AUTO)"
+	ovr_grid="$(cat "$OVR_GRID_FILE" 2>/dev/null || echo none)"
 	pid="$(cat "$PID_FILE" 2>/dev/null || echo none)"
 	radios_owl="$(get_owl_radios 2>/dev/null | tr '\n' ' ')"
 	printf 'version=%s\n' "$VERSION"
 	printf 'enabled=%s profile=%s\n' "$ENABLED" "$PROFILE"
 	printf 'state=%s override=%s pid=%s\n' "$st" "$ovr" "$pid"
+	printf 'override_grid=%s\n' "$ovr_grid"
 	printf 'owl_radios=%s\n' "${radios_owl:-none}"
 	printf 'canary_ips=%s\n' "${CANARY_IPS:-none}"
 	printf 'canary_macs=%s\n' "${CANARY_MACS:-none}"

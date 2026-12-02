@@ -72,7 +72,7 @@ Inspect the output carefully:
      - Leave LEDs untouched (`manage_leds='0'`).
 
    - **Question 4 of N — Physical Mode-Toggle Button (`--button`):**
-     - `wps` / `rfkill` / `both` (offer only buttons detected in `[LEDS_AND_BUTTONS]`): short press (`<= 3 s`) cycles `AUTO -> FORCE_NORMAL -> FORCE_OWL`; long press (`> 3 s`) keeps stock behavior.
+     - `wps` / `rfkill` / `both` (offer only buttons detected in `[LEDS_AND_BUTTONS]`): short press (`<= 3 s`) toggles Normal <-> Low-Power (`FORCE_NORMAL` / `FORCE_OWL`) and holds until canary grid status flips (`ONLINE <-> OFFLINE`), then auto-resets to `AUTO`; long press (`> 3 s`) keeps stock behavior.
      - `none` **(Recommended)**: do not modify router buttons.
 
    - **Question 5 of 5 (Conditional — ONLY if detected in Step 1):**

@@ -4,7 +4,7 @@
 
 A lightweight BusyBox `ash` daemon (`owld` under `procd`) and AI agent skill for OpenWrt routers (`22.03`–`25.12+`, both `opkg` and `apk`). **openwrt-owl** (*OpenWrt Low-power*) cuts router idle power draw by **30–40%** during grid outages on UPS power without killing active Wi-Fi or writing runtime changes to flash.
 
-The OpenWrt package in [`openwrt/`](openwrt/) is `51.5 KiB` total (`43.3 KiB` installed; `owld` is `40.5 KiB`), has zero external dependencies (`jq` and `python` are not needed), uses under `1 MB` of RAM, and keeps all temporary runtime files under `/tmp/owl/`.
+The OpenWrt package in [`openwrt/`](openwrt/) is `53.4 KiB` total (`45.0 KiB` installed; `owld` is `42.2 KiB`), has zero external dependencies (`jq` and `python` are not needed), uses under `1 MB` of RAM, and keeps all temporary runtime files under `/tmp/owl/`.
 
 ## Real-World Power Draw
 
@@ -30,7 +30,7 @@ When a blackout is confirmed:
 | `comfort` | On blackout confirm (~90s) | Never touched | Always on | Good if you need full 5/6 GHz speed or use different SSIDs on 2.4 and 5 GHz |
 | `aggressive` | On blackout confirm (~90s) | Off right away (~90s) | Always on | Maximum battery time from minute one |
 
-Physical button overrides (`--button`) are **off by default (`none`)**. If you want to toggle modes manually with `wps` or `rfkill`, short press (`<= 3s`) cycles `AUTO -> FORCE_NORMAL -> FORCE_OWL` in RAM, while holding it (`> 3s`) runs your original stock button script (`.orig`).
+Physical button overrides (`--button`) are **off by default (`none`)**. If you want to toggle modes manually with `wps` or `rfkill`, short press (`<= 3s`) switches between Normal (`FORCE_NORMAL`) and Low-Power (`FORCE_OWL`) in RAM and holds your choice until canary grid status changes (`ONLINE <-> OFFLINE`), then automatically returns control to `AUTO`; holding it (`> 3s`) runs your original stock button script (`.orig`).
 
 ## Before You Set It Up
 

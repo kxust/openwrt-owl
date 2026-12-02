@@ -10,6 +10,8 @@ esac
 
 STATE_DIR="${OWL_STATE_DIR:-/tmp/owl}"
 OVR="$STATE_DIR/override"
+OVR_GRID="$STATE_DIR/override_grid"
+STATE_FILE="$STATE_DIR/state"
 PID_FILE="$STATE_DIR/daemon.pid"
 BTN_NAME="$(basename "$0")"
 ORIG_HANDLER="/etc/rc.button/${BTN_NAME}.orig"
@@ -35,14 +37,19 @@ if [ "$seen" -gt 3 ] || ! pid_is_daemon "$pid"; then
 fi
 
 mkdir -p "$STATE_DIR"
-cur="$(cat "$OVR" 2>/dev/null || echo AUTO)"
-case "$cur" in
-	AUTO)         next="FORCE_NORMAL" ;;
-	FORCE_NORMAL) next="FORCE_OWL" ;;
-	*)            next="AUTO" ;;
+cur_ovr="$(cat "$OVR" 2>/dev/null || echo AUTO)"
+cur_state="$(cat "$STATE_FILE" 2>/dev/null || echo NORMAL)"
+case "$cur_ovr:$cur_state" in
+	FORCE_OWL:*|*:OWL_STAGE1|*:OWL_STAGE2)
+		next="FORCE_NORMAL"
+		;;
+	*)
+		next="FORCE_OWL"
+		;;
 esac
 
 printf '%s\n' "$next" > "$OVR"
-logger -t owl "Button override ($BTN_NAME): $cur -> $next"
+rm -f "$OVR_GRID"
+logger -t owl "Button override ($BTN_NAME): $cur_state ($cur_ovr) -> $next"
 kill -USR1 "$pid" 2>/dev/null
 exit 0
