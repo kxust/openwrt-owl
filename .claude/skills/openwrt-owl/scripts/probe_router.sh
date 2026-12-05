@@ -29,6 +29,7 @@ SYS_CPUFREQ="${OWL_SYS_CPUFREQ:-/sys/devices/system/cpu/cpufreq}"
 SYS_HWMON="${OWL_SYS_HWMON:-/sys/class/hwmon}"
 SYS_USB="${OWL_SYS_USB:-/sys/bus/usb/devices}"
 ETC_DIR="${OWL_ETC_DIR:-/etc}"
+STATE_DIR="${OWL_STATE_DIR:-/tmp/owl}"
 DHCP_LEASES="${OWL_DHCP_LEASES:-/tmp/dhcp.leases}"
 JSHN_SH="${OWL_JSHN_SH:-/usr/share/libubox/jshn.sh}"
 FUNCTIONS_SH="${OWL_FUNCTIONS_SH:-/lib/functions.sh}"
@@ -90,6 +91,23 @@ else
 	echo "sqm_enabled=0"
 fi
 [ -r "$ETC_DIR/config/mwan3" ] && echo "mwan3_present=1" || echo "mwan3_present=0"
+owl_installed=0
+if [ -x "$ETC_DIR/init.d/owl" ] || [ -f "$ETC_DIR/config/owl" ]; then
+	owl_installed=1
+fi
+owl_running=0
+if [ -r "$STATE_DIR/daemon.pid" ]; then
+	_opid="$(cat "$STATE_DIR/daemon.pid" 2>/dev/null || true)"
+	case "$_opid" in
+		''|*[!0-9]*) ;;
+		*) kill -0 "$_opid" 2>/dev/null && owl_running=1 ;;
+	esac
+fi
+legacy_eco=0
+if [ -x "$ETC_DIR/init.d/eco-blackout" ] || [ -f "$ETC_DIR/config/eco-blackout" ]; then
+	legacy_eco=1
+fi
+echo "owl_installed=$owl_installed owl_running=$owl_running legacy_eco_blackout=$legacy_eco"
 
 echo "=== [SSH] ==="
 echo "SSH_CONNECTION=${SSH_CONNECTION:-none}"
@@ -379,6 +397,15 @@ if [ -d "$SYS_LEDS" ]; then
 		br="$(cat "$l/brightness" 2>/dev/null || echo 0)"
 		echo "led=$(basename "$l") trigger=${tr:-none} brightness=$br"
 	done
+	power_led_timer=0
+	for l in "$SYS_LEDS"/*power* "$SYS_LEDS"/*status*; do
+		[ -d "$l" ] || continue
+		if grep -qw "timer" "$l/trigger" 2>/dev/null; then
+			power_led_timer=1
+		fi
+		break
+	done
+	echo "power_led_timer=$power_led_timer"
 fi
 if [ -d "$ETC_DIR/rc.button" ]; then
 	ls -l "$ETC_DIR/rc.button" 2>/dev/null || true
@@ -608,7 +635,7 @@ SAFE_ARGS=""
 for arg in "$@"; do
 	case "$arg" in
 		''|*[!0-9a-fA-F.:]*)
-			echo "Invalid candidate canary IP (expected IPv4/IPv6): $arg" >&2
+			echo "Invalid candidate canary IP/MAC (expected IPv4, IPv6, or MAC): $arg" >&2
 			exit 1
 			;;
 		*)
