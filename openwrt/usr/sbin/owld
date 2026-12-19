@@ -28,6 +28,7 @@ LED_BAK="$STATE_DIR/leds.bak"
 RADIOS_DOWN_FILE="$STATE_DIR/radios_down"
 PORTS_BAK="$STATE_DIR/ports.bak"
 CPUFREQ_BAK="$STATE_DIR/cpufreq.bak"
+HOOK_MARK="$STATE_DIR/hook.active"
 IFSTATS_FILE="$STATE_DIR/ifstats"
 STATE_FILE="$STATE_DIR/state"
 DEADMAN_FILE="$STATE_DIR/deadman.armed"
@@ -109,7 +110,7 @@ is_valid_ipv4() {
 }
 
 is_valid_ipv6() {
-	local ip="$1" old_ifs g
+	local ip="$1" old_ifs g cnt=0
 	is_valid_mac "$ip" && return 1
 	case "$ip" in
 		''|*:*:*) ;;
@@ -132,9 +133,11 @@ is_valid_ipv6() {
 			for g in $ip; do
 				[ -z "$g" ] && continue
 				[ "${#g}" -le 4 ] || { IFS="$old_ifs"; return 1; }
+				cnt=$((cnt + 1))
 			done
 			IFS="$old_ifs"
-			return 0
+			[ "$cnt" -ge 1 ] && [ "$cnt" -le 7 ]
+			return $?
 			;;
 		*)
 			old_ifs="$IFS"
@@ -639,7 +642,7 @@ resolve_mac_to_ip() {
 		ip="$(uci show dhcp 2>/dev/null | awk -v target="$target" '
 			/^dhcp\.[^.=]+\.mac=/ {
 				sec = $0; sub(/^dhcp\./, "", sec); sub(/\.mac=.*$/, "", sec)
-				val = $0; sub(/^[^=]+=/, "", val); gsub(/\x27/, "", val)
+				val = $0; sub(/^[^=]+=/, "", val); gsub("\047", "", val)
 				n = split(tolower(val), arr, /[[:space:]]+/)
 				for (i = 1; i <= n; i++) {
 					if (arr[i] == target) matched[sec] = 1
@@ -647,7 +650,7 @@ resolve_mac_to_ip() {
 			}
 			/^dhcp\.[^.=]+\.ip=/ {
 				sec = $0; sub(/^dhcp\./, "", sec); sub(/\.ip=.*$/, "", sec)
-				val = $0; sub(/^[^=]+=/, "", val); gsub(/\x27/, "", val)
+				val = $0; sub(/^[^=]+=/, "", val); gsub("\047", "", val)
 				ips[sec] = val
 			}
 			END {
@@ -890,7 +893,7 @@ _extract_uci_wan_ifaces() {
 				if (eq <= 1) next
 				lhs = substr($0, 1, eq - 1)
 				val = substr($0, eq + 1)
-				gsub(/\x27|"/, "", val)
+				gsub("\047|\"", "", val)
 				rest = lhs
 				sub(/^firewall\./, "", rest)
 				dot = index(rest, ".")
@@ -1090,7 +1093,7 @@ refresh_auto_protected_ports() {
 				if (eq <= 1) next
 				lhs = substr($0, 1, eq - 1)
 				val = substr($0, eq + 1)
-				gsub(/\x27|"/, "", val)
+				gsub("\047|\"", "", val)
 				rest = lhs
 				sub(/^network\./, "", rest)
 				dot = index(rest, ".")
@@ -1350,15 +1353,21 @@ run_hook() {
 	return 0
 }
 
+has_stage1_state() {
+	[ -f "$LED_BAK" ] || [ -f "$PORTS_BAK" ] || [ -f "$CPUFREQ_BAK" ] || [ -f "$HOOK_MARK" ] || [ -f "$STATE_DIR/hooks_stopped_svcs" ]
+}
+
 apply_owl_stage1() {
 	acquire_lock || return 1
 	local already=0
-	[ -f "$LED_BAK" ] || [ -f "$PORTS_BAK" ] || [ -f "$CPUFREQ_BAK" ] && already=1
+	has_stage1_state && already=1
 	leds_off
 	ports_downshift
 	cpufreq_owl
 	if [ "$already" = "0" ] && [ -x "$HOOK_DIR/owl-on.sh" ]; then
-		run_hook "$HOOK_DIR/owl-on.sh" || true
+		if run_hook "$HOOK_DIR/owl-on.sh"; then
+			ensure_state_dir && : > "$HOOK_MARK"
+		fi
 	fi
 	printf '%s\n' "OWL_STAGE1" > "$STATE_FILE"
 	[ "$already" = "0" ] && log_info "Entered Owl Stage 1 (LEDs/cpufreq/hooks)"
@@ -1423,7 +1432,7 @@ wait_for_radios_netdevs() {
 }
 
 has_active_owl_state() {
-	[ -f "$RADIOS_DOWN_FILE" ] || [ -f "$LED_BAK" ] || [ -f "$PORTS_BAK" ] || [ -f "$CPUFREQ_BAK" ] || [ -f "$STATE_DIR/hooks_stopped_svcs" ]
+	[ -f "$RADIOS_DOWN_FILE" ] || has_stage1_state
 }
 
 restore_normal() {
@@ -1449,6 +1458,7 @@ restore_normal() {
 	if [ "$had_owl" = "1" ] && [ -x "$HOOK_DIR/owl-off.sh" ]; then
 		run_hook "$HOOK_DIR/owl-off.sh" || true
 	fi
+	rm -f "$HOOK_MARK"
 	leds_restore
 	rm -f "$IFSTATS_FILE"
 	printf '%s\n' "NORMAL" > "$STATE_FILE"

@@ -41,7 +41,7 @@ service_stopped() {
 			i=$((i + 1))
 		done
 	fi
-	if [ -f "$STATE_DIR/radios_down" ] || [ -f "$STATE_DIR/leds.bak" ] || [ -f "$STATE_DIR/ports.bak" ] || [ -f "$STATE_DIR/cpufreq.bak" ] || [ -f "$STATE_DIR/hooks_stopped_svcs" ]; then
+	if [ -f "$STATE_DIR/radios_down" ] || [ -f "$STATE_DIR/leds.bak" ] || [ -f "$STATE_DIR/ports.bak" ] || [ -f "$STATE_DIR/cpufreq.bak" ] || [ -f "$STATE_DIR/hook.active" ] || [ -f "$STATE_DIR/hooks_stopped_svcs" ]; then
 		"$PROG" --restore >/dev/null 2>&1
 	fi
 }

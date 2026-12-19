@@ -320,7 +320,7 @@ if command -v uci >/dev/null 2>&1; then
 			eq = index($0, "=")
 			if (eq <= 1) next
 			lhs = substr($0, 1, eq - 1); val = substr($0, eq + 1)
-			gsub(/\x27|"/, "", val)
+			gsub("\047|\"", "", val)
 			rest = lhs; sub(/^firewall\./, "", rest); dot = index(rest, ".")
 			if (dot == 0) next
 			sec = substr(rest, 1, dot - 1); key = substr(rest, dot + 1)
@@ -344,7 +344,7 @@ if command -v uci >/dev/null 2>&1; then
 			eq = index($0, "=")
 			if (eq <= 1) next
 			lhs = substr($0, 1, eq - 1); val = substr($0, eq + 1)
-			gsub(/\x27|"/, "", val)
+			gsub("\047|\"", "", val)
 			rest = lhs; sub(/^network\./, "", rest); dot = index(rest, ".")
 			if (dot == 0) { sec_type[rest] = val; next }
 			sec = substr(rest, 1, dot - 1); key = substr(rest, dot + 1)
@@ -536,17 +536,17 @@ if command -v uci >/dev/null 2>&1; then
 	static_hosts="$(uci show dhcp 2>/dev/null | awk '
 		/^dhcp\.[^.=]+\.mac=/ {
 			sec=$0; sub(/^dhcp\./,"",sec); sub(/\.mac=.*$/,"",sec)
-			v=$0; sub(/^[^=]+=/,"",v); gsub(/\x27/,"",v)
+			v=$0; sub(/^[^=]+=/,"",v); gsub("\047","",v)
 			mac[sec]=tolower(v)
 		}
 		/^dhcp\.[^.=]+\.ip=/ {
 			sec=$0; sub(/^dhcp\./,"",sec); sub(/\.ip=.*$/,"",sec)
-			v=$0; sub(/^[^=]+=/,"",v); gsub(/\x27/,"",v)
+			v=$0; sub(/^[^=]+=/,"",v); gsub("\047","",v)
 			ip[sec]=v
 		}
 		/^dhcp\.[^.=]+\.name=/ {
 			sec=$0; sub(/^dhcp\./,"",sec); sub(/\.name=.*$/,"",sec)
-			v=$0; sub(/^[^=]+=/,"",v); gsub(/\x27/,"",v)
+			v=$0; sub(/^[^=]+=/,"",v); gsub("\047","",v)
 			name[sec]=v
 		}
 		END {
