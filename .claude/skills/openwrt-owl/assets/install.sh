@@ -119,11 +119,30 @@ src_file() {
 	fi
 }
 
+files_equal() {
+	local f1="$1" f2="$2" h1 h2
+	[ -f "$f1" ] && [ -f "$f2" ] || return 1
+	if command -v cmp >/dev/null 2>&1; then
+		cmp -s "$f1" "$f2" 2>/dev/null
+		return $?
+	fi
+	if command -v md5sum >/dev/null 2>&1; then
+		h1="$(md5sum "$f1" 2>/dev/null | awk '{print $1}')"
+		h2="$(md5sum "$f2" 2>/dev/null | awk '{print $1}')"
+		[ -n "$h1" ] && [ "$h1" = "$h2" ]
+		return $?
+	fi
+	awk 'NR==FNR { a[NR]=$0; n=NR; next } { m=FNR; if (m>n || a[m]!=$0) exit 1 } END { if (m!=n) exit 1 }' "$f1" "$f2" 2>/dev/null
+}
+
 do_install() {
-	local free_kb btn_target s_daemon s_init s_uci s_btn
+	local free_kb min_kb=128 btn_target s_daemon s_init s_uci s_btn
 	free_kb="$(free_overlay_kb)"
-	if [ "$free_kb" -ge 0 ] && [ "$free_kb" -lt 64 ]; then
-		echo "ERROR: Insufficient free space (${free_kb} KiB < 64 KiB)" >&2
+	if [ -f "$ROOT_DIR/usr/sbin/owld" ]; then
+		min_kb=64
+	fi
+	if [ "$free_kb" -ge 0 ] && [ "$free_kb" -lt "$min_kb" ]; then
+		echo "ERROR: Insufficient free space in /overlay (${free_kb} KiB < ${min_kb} KiB required to keep JFFS2 headroom)" >&2
 		exit 1
 	fi
 
@@ -162,10 +181,15 @@ do_install() {
 		[ "$btn_target" = "both" ] && btn_list="wps rfkill"
 		for b in $btn_list; do
 			local dst="$ROOT_DIR/etc/rc.button/$b"
+			local rom_btn="$ROOT_DIR/rom/etc/rc.button/$b"
 			if [ -f "$dst" ] && ! grep -q "openwrt-owl" "$dst" 2>/dev/null && [ ! -f "${dst}.orig" ]; then
-				run_cmd cp "$dst" "${dst}.orig"
-				run_cmd chmod 755 "${dst}.orig"
-				add_sysupgrade_path "/etc/rc.button/${b}.orig"
+				if files_equal "$dst" "$rom_btn"; then
+					: # Matches read-only /rom stock handler; restore from /rom on uninstall instead of polluting sysupgrade.conf
+				else
+					run_cmd cp "$dst" "${dst}.orig"
+					run_cmd chmod 755 "${dst}.orig"
+					add_sysupgrade_path "/etc/rc.button/${b}.orig"
+				fi
 			fi
 			run_cmd cp "$s_btn" "$dst"
 			run_cmd chmod 755 "$dst"
@@ -196,10 +220,14 @@ do_uninstall() {
 
 	for btn in wps rfkill; do
 		local dst="$ROOT_DIR/etc/rc.button/$btn"
+		local rom_btn="$ROOT_DIR/rom/etc/rc.button/$btn"
 		if [ -f "$dst" ] && grep -q "openwrt-owl" "$dst" 2>/dev/null; then
 			if [ -f "${dst}.orig" ]; then
 				run_cmd mv -f "${dst}.orig" "$dst"
 				remove_sysupgrade_path "/etc/rc.button/${btn}.orig"
+			elif [ -f "$rom_btn" ]; then
+				run_cmd cp "$rom_btn" "$dst"
+				run_cmd chmod 755 "$dst"
 			else
 				run_cmd rm -f "$dst"
 			fi

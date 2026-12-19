@@ -34,6 +34,51 @@ DHCP_LEASES="${OWL_DHCP_LEASES:-/tmp/dhcp.leases}"
 JSHN_SH="${OWL_JSHN_SH:-/usr/share/libubox/jshn.sh}"
 FUNCTIONS_SH="${OWL_FUNCTIONS_SH:-/lib/functions.sh}"
 
+clean_host() {
+	printf '%s' "${1:-}" | tr -cd 'A-Za-z0-9._-' | cut -c1-63
+}
+
+clean_label() {
+	printf '%s' "${1:-}" | tr -cd 'A-Za-z0-9 _.+@:()-' | cut -c1-64
+}
+
+resolve_bridge_port() {
+	local tip="$1" br="$2" mac="" p="" pno="" d phex
+	[ -n "$tip" ] && [ -n "$br" ] && command -v ip >/dev/null 2>&1 || return 0
+	mac="$(ip neigh show "$tip" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="lladdr"){print tolower($(i+1)); exit}}')"
+	case "$mac" in
+		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+		*) return 0 ;;
+	esac
+	if command -v bridge >/dev/null 2>&1; then
+		p="$(bridge fdb show 2>/dev/null | awk -v m="$mac" '
+			tolower($1) == m && $0 !~ / permanent/ && $0 !~ / self/ {
+				for (i = 2; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }
+			}
+		')"
+	fi
+	if [ -z "$p" ] && command -v brctl >/dev/null 2>&1 && [ -d "$SYS_NET/$br/brif" ]; then
+		pno="$(brctl showmacs "$br" 2>/dev/null | awk -v m="$mac" 'tolower($2) == m && $3 != "yes" { print $1; exit }')"
+		case "$pno" in
+			''|*[!0-9]*) ;;
+			*)
+				for d in "$SYS_NET/$br/brif"/*; do
+					[ -r "$d/port_no" ] || continue
+					phex="$(cat "$d/port_no" 2>/dev/null || true)"
+					if [ -n "$phex" ] && [ "$(printf '%d' "$phex" 2>/dev/null || echo -1)" = "$pno" ]; then
+						p="$(basename "$d")"
+						break
+					fi
+				done
+				;;
+		esac
+	fi
+	case "$p" in
+		''|*[!A-Za-z0-9_.:@-]*) ;;
+		*) printf '%s\n' "$p" ;;
+	esac
+}
+
 echo "=== [SYSTEM] ==="
 if command -v ubus >/dev/null 2>&1; then
 	ubus call system board 2>/dev/null || true
@@ -113,9 +158,22 @@ echo "=== [SSH] ==="
 echo "SSH_CONNECTION=${SSH_CONNECTION:-none}"
 if [ -n "${SSH_CONNECTION:-}" ] && command -v ip >/dev/null 2>&1; then
 	ssh_src="${SSH_CONNECTION%% *}"
-	echo "ssh_client_ip=$ssh_src"
-	ip route get "$ssh_src" 2>/dev/null || true
-	ip neigh show "$ssh_src" 2>/dev/null || true
+	case "$ssh_src" in
+		''|*[!0-9a-fA-F.:]*) ;;
+		*)
+			echo "ssh_client_ip=$ssh_src"
+			ssh_rt="$(ip route get "$ssh_src" 2>/dev/null || true)"
+			[ -n "$ssh_rt" ] && printf '%s\n' "$ssh_rt"
+			ip neigh show "$ssh_src" 2>/dev/null || true
+			ssh_dev="$(printf '%s\n' "$ssh_rt" | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+			case "$ssh_dev" in
+				br-*)
+					ssh_bp="$(resolve_bridge_port "$ssh_src" "$ssh_dev")"
+					[ -n "$ssh_bp" ] && echo "ssh_bridge_port=$ssh_bp"
+					;;
+			esac
+			;;
+	esac
 fi
 
 echo "=== [WIRELESS] ==="
@@ -176,7 +234,8 @@ if [ -r "$JSHN_SH" ] && command -v ubus >/dev/null 2>&1; then
 						esac
 						json_select ..
 					fi
-					echo "  iface=$i ifname=${ifname:-none} mode=${mode:-?} ssid='${ssid:-}' networks='$nets' wds=${wds:-0} mld=${mld:-none}"
+					ssid_safe="$(clean_label "${ssid:-}")"
+					echo "  iface=$i ifname=${ifname:-none} mode=${mode:-?} ssid='${ssid_safe}' networks='$nets' wds=${wds:-0} mld=${mld:-none}"
 					if [ -n "$ifname" ] && command -v iw >/dev/null 2>&1; then
 						macs="$(iw dev "$ifname" station dump 2>/dev/null | awk '/^Station /{printf "%s ", tolower($2)}')"
 						[ -n "$macs" ] && echo "    stations[${band:-$hwmode}]=$macs"
@@ -236,6 +295,23 @@ if command -v ip >/dev/null 2>&1; then
 	if [ -n "$rt_default" ]; then
 		printf '%s\n' "$rt_default" | sed 's/^/default_route=/'
 		rt_devs="$(printf '%s\n' "$rt_default" | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") printf "%s ", $(i + 1) }')"
+		gw_pairs="$(printf '%s\n' "$rt_default" | awk '
+			{
+				gw = ""; dv = ""
+				for (i = 1; i < NF; i++) {
+					if ($i == "via") gw = $(i + 1)
+					else if ($i == "dev") dv = $(i + 1)
+				}
+				if (gw != "" && dv ~ /^br-/) print gw "|" dv
+			}
+		')"
+		for gp in $gw_pairs; do
+			gw_bp="$(resolve_bridge_port "${gp%%|*}" "${gp#*|}")"
+			if [ -n "$gw_bp" ]; then
+				echo "gw_bridge_port=$gw_bp"
+				rt_devs="$rt_devs $gw_bp"
+			fi
+		done
 	fi
 fi
 if command -v uci >/dev/null 2>&1; then
@@ -433,7 +509,7 @@ if [ -d "$SYS_HWMON" ]; then
 fi
 if [ -d "$SYS_USB" ]; then
 	for u in "$SYS_USB"/*/product; do
-		[ -r "$u" ] && echo "usb_device=$(cat "$u" 2>/dev/null)"
+		[ -r "$u" ] && echo "usb_device=$(clean_label "$(cat "$u" 2>/dev/null || true)")"
 	done
 fi
 if command -v ubus >/dev/null 2>&1 && ubus list poe >/dev/null 2>&1; then
@@ -519,6 +595,7 @@ lookup_neigh_mac_by_ip() {
 
 if [ -n "$static_hosts" ]; then
 	printf '%s\n' "$static_hosts" | while IFS='|' read -r sm si sn; do
+		sn="$(clean_host "${sn:-}")"
 		[ -n "$sm" ] && echo "static_host mac=$sm ip=${si:-none} name=${sn:-unknown}"
 	done
 else
@@ -534,10 +611,12 @@ for m in $macs_2g; do
 	ip_c="${st_res%%|*}"
 	[ -z "$ip_c" ] && ip_c="${ls_res%%|*}"
 	[ -z "$ip_c" ] && ip_c="$(lookup_neigh_ip_by_mac "$m")"
+	case "$ip_c" in *[!0-9a-fA-F.:]*) ip_c="" ;; esac
 	hn="${st_res#*|}"
 	[ -z "$hn" ] && hn="${ls_res#*|}"
 	st_flag="no"; [ -n "${st_res%%|*}" ] && st_flag="yes"
 	[ "$hn" = "*" ] && hn=""
+	hn="$(clean_host "$hn")"
 	echo "candidate source=wifi_2g mac=$m ip=${ip_c:-unknown} hostname=${hn:-unknown} static_dhcp=$st_flag"
 done
 
@@ -545,6 +624,11 @@ if [ -r "$DHCP_LEASES" ]; then
 	while read -r _exp lm lip lhn _cid; do
 		[ -n "$lm" ] || continue
 		lm="$(printf '%s' "$lm" | tr 'A-F' 'a-f')"
+		case "$lm" in
+			[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+			*) continue ;;
+		esac
+		case "$lip" in *[!0-9a-fA-F.:]*) lip="" ;; esac
 		case " $high_band_macs $seen_cand " in
 			*" $lm "*) continue ;;
 		esac
@@ -552,6 +636,7 @@ if [ -r "$DHCP_LEASES" ]; then
 		st_res="$(lookup_static_by_mac "$lm")"
 		st_flag="no"; [ -n "${st_res%%|*}" ] && st_flag="yes"
 		[ "$lhn" = "*" ] && lhn=""
+		lhn="$(clean_host "$lhn")"
 		echo "candidate source=dhcp_lan mac=$lm ip=${lip:-unknown} hostname=${lhn:-unknown} static_dhcp=$st_flag"
 	done < "$DHCP_LEASES"
 fi
@@ -689,7 +774,11 @@ enrich_candidates() {
 	'
 }
 
-TMP_OUT="$(mktemp 2>/dev/null || printf '%s' "${TMPDIR:-/tmp}/owl-probe.$$")"
+umask 077
+TMP_OUT="$(mktemp "${TMPDIR:-/tmp}/owl-probe.XXXXXX" 2>/dev/null || mktemp 2>/dev/null || {
+	_fb="${TMPDIR:-/tmp}/owl-probe.$$.$(date +%s 2>/dev/null || echo 0)"
+	(set -C; : > "$_fb") && printf '%s' "$_fb"
+})"
 trap 'rm -f "$TMP_OUT"' EXIT
 trap 'rm -f "$TMP_OUT"; exit 130' INT
 trap 'rm -f "$TMP_OUT"; exit 143' TERM
@@ -698,7 +787,7 @@ if [ "$TARGET" = "--local" ]; then
 	emit_probe_script | sh -s -- "$@" > "$TMP_OUT"
 else
 	case "$TARGET" in
-		*[!A-Za-z0-9_.@:-]*)
+		''|-*|*[!A-Za-z0-9_.@:-]*|*@*@*)
 			echo "Invalid SSH target: $TARGET" >&2
 			exit 1
 			;;
@@ -706,10 +795,10 @@ else
 	ssh_rc=0
 	if [ "$USE_ASKPASS" = "1" ]; then
 		# shellcheck disable=SC2086
-		emit_probe_script | ssh -o ConnectTimeout=8 "$TARGET" "sh -s --$SAFE_ARGS" > "$TMP_OUT" || ssh_rc=$?
+		emit_probe_script | ssh -o ConnectTimeout=8 -- "$TARGET" "sh -s --$SAFE_ARGS" > "$TMP_OUT" || ssh_rc=$?
 	else
 		# shellcheck disable=SC2086
-		emit_probe_script | ssh -o BatchMode=yes -o ConnectTimeout=8 "$TARGET" "sh -s --$SAFE_ARGS" > "$TMP_OUT" || ssh_rc=$?
+		emit_probe_script | ssh -o BatchMode=yes -o ConnectTimeout=8 -- "$TARGET" "sh -s --$SAFE_ARGS" > "$TMP_OUT" || ssh_rc=$?
 		if [ "$ssh_rc" -ne 0 ]; then
 			echo "SSH BatchMode failed (exit $ssh_rc). For password auth / SSH_ASKPASS, re-run with --askpass." >&2
 		fi

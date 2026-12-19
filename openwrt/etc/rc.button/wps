@@ -36,7 +36,17 @@ if [ "$seen" -gt 3 ] || ! pid_is_daemon "$pid"; then
 	exit 0
 fi
 
-mkdir -p "$STATE_DIR"
+umask 077
+if [ -L "$STATE_DIR" ]; then
+	exit 1
+fi
+if [ -d "$STATE_DIR" ] && [ "$(id -u 2>/dev/null)" = "0" ]; then
+	if ! ls -ldn "$STATE_DIR" 2>/dev/null | awk 'NR==1 { exit ($3 == 0 ? 0 : 1) }'; then
+		exit 1
+	fi
+fi
+mkdir -p "$STATE_DIR" 2>/dev/null || exit 1
+chmod 700 "$STATE_DIR" 2>/dev/null || true
 cur_ovr="$(cat "$OVR" 2>/dev/null || echo AUTO)"
 cur_state="$(cat "$STATE_FILE" 2>/dev/null || echo NORMAL)"
 case "$cur_ovr:$cur_state" in
