@@ -92,10 +92,11 @@ detect_button_name() {
 }
 
 add_sysupgrade_path() {
-	local conf="$ROOT_DIR/etc/sysupgrade.conf" p="$1"
+	local conf="$ROOT_DIR/etc/sysupgrade.conf" p="$1" tmp
 	[ "$DRY_RUN" = "1" ] && { printf '[dry-run] sysupgrade.conf += %s\n' "$p"; return 0; }
 	touch "$conf"
-	grep -qxF "$p" "$conf" 2>/dev/null || printf '%s\n' "$p" >> "$conf"
+	tmp="${conf}.tmp.$$"
+	awk -v p="$p" 'BEGIN { f = 0 } $0 == p { f = 1 } { print } END { if (!f) print p }' "$conf" > "$tmp" && mv -f "$tmp" "$conf"
 }
 
 remove_sysupgrade_path() {

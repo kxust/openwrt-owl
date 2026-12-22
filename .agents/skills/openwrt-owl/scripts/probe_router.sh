@@ -51,9 +51,14 @@ resolve_bridge_port() {
 		*) return 0 ;;
 	esac
 	if command -v bridge >/dev/null 2>&1; then
-		p="$(bridge fdb show 2>/dev/null | awk -v m="$mac" '
+		p="$(bridge fdb show 2>/dev/null | awk -v m="$mac" -v br="$br" '
 			tolower($1) == m && $0 !~ / permanent/ && $0 !~ / self/ {
-				for (i = 2; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }
+				hm = 0; om = 0; dv = ""
+				for (i = 2; i <= NF; i++) {
+					if ($i == "master") { hm = 1; if ($(i + 1) == br) om = 1 }
+					else if ($i == "dev") dv = $(i + 1)
+				}
+				if ((!hm || om) && dv != "") { print dv; exit }
 			}
 		')"
 	fi
@@ -236,14 +241,19 @@ if [ -r "$JSHN_SH" ] && command -v ubus >/dev/null 2>&1; then
 					fi
 					ssid_safe="$(clean_label "${ssid:-}")"
 					echo "  iface=$i ifname=${ifname:-none} mode=${mode:-?} ssid='${ssid_safe}' networks='$nets' wds=${wds:-0} mld=${mld:-none}"
-					if [ -n "$ifname" ] && command -v iw >/dev/null 2>&1; then
-						macs="$(iw dev "$ifname" station dump 2>/dev/null | awk '/^Station /{printf "%s ", tolower($2)}')"
+					if [ -n "$ifname" ]; then
+						macs=""
+						if command -v iw >/dev/null 2>&1; then
+							macs="$(iw dev "$ifname" station dump 2>/dev/null | awk '/^Station /{printf "%s ", tolower($2)}')"
+						elif command -v iwinfo >/dev/null 2>&1; then
+							macs="$(iwinfo "$ifname" assoclist 2>/dev/null | awk '/^[0-9A-Fa-f]{2}:/{printf "%s ", tolower($1)}')"
+						fi
 						[ -n "$macs" ] && echo "    stations[${band:-$hwmode}]=$macs"
 						case "$band:$hwmode" in
 							2g:*|:11b|:11g|:11ng)
 								[ "$mode" = "ap" ] && macs_2g="$macs_2g $macs"
 								;;
-							5g:*|6g:*|:11a|:11na|:11ac|:11ax)
+							5g:*|6g:*|:11a|:11na|:11ac)
 								high_band_macs="$high_band_macs $macs"
 								;;
 						esac
@@ -478,8 +488,8 @@ if [ -d "$SYS_LEDS" ]; then
 		[ -d "$l" ] || continue
 		if grep -qw "timer" "$l/trigger" 2>/dev/null; then
 			power_led_timer=1
+			break
 		fi
-		break
 	done
 	echo "power_led_timer=$power_led_timer"
 fi

@@ -14,7 +14,8 @@ OVR_GRID="$STATE_DIR/override_grid"
 STATE_FILE="$STATE_DIR/state"
 PID_FILE="$STATE_DIR/daemon.pid"
 BTN_NAME="$(basename "$0")"
-ORIG_HANDLER="/etc/rc.button/${BTN_NAME}.orig"
+ORIG_HANDLER="${OWL_ETC_DIR:-/etc}/rc.button/${BTN_NAME}.orig"
+ROM_HANDLER="${OWL_ROM_DIR:-/rom}/etc/rc.button/${BTN_NAME}"
 
 pid_is_daemon() {
 	local p="$1"
@@ -32,6 +33,8 @@ pid="$(cat "$PID_FILE" 2>/dev/null)"
 if [ "$seen" -gt 3 ] || ! pid_is_daemon "$pid"; then
 	if [ -x "$ORIG_HANDLER" ]; then
 		exec "$ORIG_HANDLER" "$@"
+	elif [ -x "$ROM_HANDLER" ] && ! grep -q "openwrt-owl" "$ROM_HANDLER" 2>/dev/null; then
+		exec "$ROM_HANDLER" "$@"
 	fi
 	exit 0
 fi
