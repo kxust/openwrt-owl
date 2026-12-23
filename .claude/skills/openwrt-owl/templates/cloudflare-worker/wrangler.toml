@@ -1,0 +1,18 @@
+name = "openwrt-owl-notify"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[triggers]
+# Runs every 5 minutes to detect missing router heartbeats (1 KV read/tick; writes only on state transition)
+crons = ["*/5 * * * *"]
+
+[[kv_namespaces]]
+binding = "OWL_STATE"
+# Replace with the ID returned by: wrangler kv namespace create OWL_STATE
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[vars]
+# "en" or "uk"
+NOTIFY_LANG = "en"
+# Seconds without heartbeat before UPS/WAN-down alert (660s = 11 min, tolerates 1 missed 5-min ping)
+HEARTBEAT_TIMEOUT_SEC = "660"

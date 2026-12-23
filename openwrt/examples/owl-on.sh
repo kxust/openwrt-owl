@@ -5,14 +5,37 @@
 
 umask 077
 STATE_DIR="${OWL_STATE_DIR:-/tmp/owl}"
+[ "$STATE_DIR" != "/" ] && STATE_DIR="${STATE_DIR%/}"
 LIST="$STATE_DIR/hooks_stopped_svcs"
+IS_ROOT=0
+[ "$(id -u 2>/dev/null)" = "0" ] && IS_ROOT=1
+
+_state_dir_ok() {
+	[ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] || return 1
+	if [ "$IS_ROOT" = "1" ]; then
+		ls -ldn "$STATE_DIR" 2>/dev/null | awk 'NR==1 { exit ($3 == 0 ? 0 : 1) }' || return 1
+	fi
+	return 0
+}
 
 for svc in transmission minidlna samba4 ksmbd; do
 	if [ -x "/etc/init.d/$svc" ] && /etc/init.d/"$svc" running 2>/dev/null; then
 		/etc/init.d/"$svc" stop >/dev/null 2>&1 || true
-		[ -L "$STATE_DIR" ] && exit 1
-		mkdir -p "$STATE_DIR"
+		if [ -e "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; then
+			if ! _state_dir_ok; then
+				if [ -L "$STATE_DIR" ] || [ ! -d "$STATE_DIR" ]; then
+					rm -f "$STATE_DIR" 2>/dev/null || exit 1
+				else
+					rm -rf "$STATE_DIR" 2>/dev/null || exit 1
+				fi
+			fi
+		fi
+		if [ ! -d "$STATE_DIR" ]; then
+			mkdir -m 700 "$STATE_DIR" 2>/dev/null || mkdir -p "$STATE_DIR" 2>/dev/null || exit 1
+		fi
 		chmod 700 "$STATE_DIR" 2>/dev/null || true
+		_state_dir_ok || exit 1
+		[ ! -L "$LIST" ] || rm -f "$LIST" 2>/dev/null || exit 1
 		if [ ! -f "$LIST" ] || ! grep -qxF "$svc" "$LIST" 2>/dev/null; then
 			printf '%s\n' "$svc" >> "$LIST"
 		fi

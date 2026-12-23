@@ -22,6 +22,20 @@ start_service() {
 	procd_close_instance
 }
 
+pid_is_daemon() {
+	local p="$1"
+	case "$p" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$p" -gt 1 ] || return 1
+	kill -0 "$p" 2>/dev/null || return 1
+	if [ -r "/proc/$p/cmdline" ]; then
+		tr '\000' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "owld" && return 0
+		return 1
+	fi
+	return 0
+}
+
 reload_service() {
 	local enabled pid
 	config_load owl
@@ -31,7 +45,7 @@ reload_service() {
 		return 0
 	fi
 	pid="$(cat "$STATE_DIR/daemon.pid" 2>/dev/null)"
-	if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+	if pid_is_daemon "$pid"; then
 		kill -HUP "$pid" 2>/dev/null || { stop; start; }
 	else
 		start
@@ -46,8 +60,7 @@ service_stopped() {
 	local pid i=0
 	if [ -f "$STATE_DIR/daemon.pid" ]; then
 		pid="$(cat "$STATE_DIR/daemon.pid" 2>/dev/null)"
-		while [ -n "$pid" ] && [ "$i" -lt 10 ]; do
-			kill -0 "$pid" 2>/dev/null || break
+		while pid_is_daemon "$pid" && [ "$i" -lt 10 ]; do
 			sleep 1
 			i=$((i + 1))
 		done

@@ -18,6 +18,7 @@ jobs:
           diff -q openwrt/etc/config/owl .agents/skills/openwrt-owl/assets/owl.uci
           diff -q openwrt/etc/rc.button/wps .agents/skills/openwrt-owl/assets/wps.button
           diff -q openwrt/install.sh .agents/skills/openwrt-owl/assets/install.sh
+          diff -q openwrt/examples/owl-notify.sh .agents/skills/openwrt-owl/assets/owl-notify.sh
       - name: Check POSIX shell syntax (sh -n)
         run: |
           for f in \
@@ -27,7 +28,53 @@ jobs:
             openwrt/install.sh \
             openwrt/examples/owl-on.sh \
             openwrt/examples/owl-off.sh \
+            openwrt/examples/owl-notify.sh \
             .agents/skills/openwrt-owl/scripts/probe_router.sh
           do
             sh -n "$f"
           done
+      - name: Check shell scripts with shellcheck (errors)
+        run: |
+          shellcheck -s dash -S error \
+            openwrt/usr/sbin/owld \
+            openwrt/etc/init.d/owl \
+            openwrt/etc/rc.button/wps \
+            openwrt/install.sh \
+            openwrt/examples/owl-on.sh \
+            openwrt/examples/owl-off.sh \
+            openwrt/examples/owl-notify.sh \
+            .agents/skills/openwrt-owl/scripts/probe_router.sh
+      - name: Shellcheck warnings (advisory)
+        continue-on-error: true
+        run: |
+          shellcheck -s dash -S warning -e SC1090,SC1091,SC2034 \
+            openwrt/usr/sbin/owld \
+            openwrt/etc/init.d/owl \
+            openwrt/etc/rc.button/wps \
+            openwrt/install.sh \
+            openwrt/examples/owl-on.sh \
+            openwrt/examples/owl-off.sh \
+            openwrt/examples/owl-notify.sh \
+            .agents/skills/openwrt-owl/scripts/probe_router.sh
+      - name: Validate Cloudflare Worker JS & wrangler.toml + LF line endings
+        run: |
+          node --input-type=module --check < .agents/skills/openwrt-owl/templates/cloudflare-worker/worker.js
+          python3 - <<'PY'
+          import pathlib, sys, tomllib
+          d = tomllib.loads(pathlib.Path(".agents/skills/openwrt-owl/templates/cloudflare-worker/wrangler.toml").read_text("utf-8"))
+          assert d["triggers"]["crons"] == ["*/5 * * * *"], d
+          assert int(d["vars"]["HEARTBEAT_TIMEOUT_SEC"]) >= 180, d
+          skill = pathlib.Path(".agents/skills/openwrt-owl/SKILL.md").read_text("utf-8").splitlines()
+          assert len(skill) <= 500, f"SKILL.md too long: {len(skill)} lines"
+          bad = []
+          for root in ("openwrt", ".agents", ".claude"):
+              for p in pathlib.Path(root).rglob("*"):
+                  if p.is_file() and b"\r\n" in p.read_bytes():
+                      bad.append(str(p))
+          if bad:
+              print("CRLF found:", bad, file=sys.stderr)
+              sys.exit(1)
+          total = sum(p.stat().st_size for p in pathlib.Path("openwrt").rglob("*") if p.is_file())
+          assert total < 100 * 1024, f"openwrt/ too large: {total}"
+          print(f"CI static checks OK (openwrt/={total} bytes, SKILL.md={len(skill)} lines)")
+          PY

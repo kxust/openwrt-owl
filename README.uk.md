@@ -4,7 +4,7 @@
 
 Невеликий демон на BusyBox `ash` (`owld` під `procd`) та AI-скіл для роутерів під **OpenWrt `22.03`–`25.12+`** (`opkg` і `apk`). **openwrt-owl** (*OpenWrt Low-power*) під час зникнення світла й роботи від ДБЖ знижує споживання роутера на **30–40%** без втрати активного Wi-Fi та без записів у флеш-пам’ять.
 
-Увесь пакет у [`openwrt/`](openwrt/) важить `53,4 КіБ` (`45,0 КіБ` при встановленні на роутер, сам `owld` — `42,2 КіБ`), не потребує сторонніх пакетів на кшталт `jq` чи `python`, бере менше `1 МБ` RAM і зберігає всі робочі файли лише в `/tmp/owl/`.
+Базовий набір на роутері займає `~57 КіБ` без стиснення (`~20 КіБ` у стисненому JFFS2 на flash; сам `owld` — `~53 КіБ`), не потребує сторонніх пакетів на кшталт `jq` чи `python`, бере менше `1 МБ` RAM і зберігає всі робочі файли лише в `/tmp/owl/` (`0700`). Опційні безкоштовні Telegram-сповіщення (`owl-notify.sh`: напряму роутер → Telegram або через Cloudflare Workers Free Tier + закритий бот зі `/status`) додають `~5 КіБ` у JFFS2 лише за потреби.
 
 ## Замір споживання на практиці
 
@@ -30,7 +30,7 @@
 | `comfort` | Одразу (~90 с) | Не вимикається ніколи | Завжди працює | Коли важлива повна швидкість або різні SSID на 2,4 і 5 ГГц |
 | `aggressive` | Одразу (~90 с) | Вимикається одразу (~90 с) | Завжди працює | Максимальний час від батареї з першої хвилини |
 
-Перехоплення фізичної кнопки (`--button`) **вимкнено за замовчуванням (`none`)**. За бажання його можна ввімкнути для `wps` або `rfkill`: коротке натискання (`<= 3 с`) перемикає між штатним (`FORCE_NORMAL`) та економним (`FORCE_OWL`) режимами в RAM і тримає вибір, доки не зміниться стан канарок (`ONLINE <-> OFFLINE`), після чого автоматично повертає керування в `AUTO`; довге натискання (`> 3 с`) викликає штатний скрипт кнопки (`.orig`).
+Перехоплення фізичної кнопки (`--button`) **вимкнено за замовчуванням (`none`)**. За бажання його можна ввімкнути для `wps` або `rfkill`: коротке натискання (`<= 3 с`) перемикає між штатним (`FORCE_NORMAL`) та економним (`FORCE_OWL`) режимами в RAM і тримає вибір, доки не зміниться стан канарок (`ONLINE <-> OFFLINE`), після чого автоматично повертає керування в `AUTO`; довге натискання (`> 3 с`) викликає штатний скрипт кнопки (`.orig` або `/rom/etc/rc.button/<btn>`).
 
 ## Що варто перевірити до початку
 
@@ -48,15 +48,22 @@
 Відкрийте репозиторій в інструменті та напишіть запит на зразок:
 > `Налаштуй openwrt-owl на моєму OpenWrt роутері root@192.168.1.1`
 
-Агент прожене read-only діагностику ([`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_router.sh)), локально на ПК підставить виробників за префіксом MAC із [`iot-oui.tsv`](.agents/skills/openwrt-owl/scripts/iot-oui.tsv) (нічого не відправляючи в інтернет), по черзі спитає про канарки (зі Static DHCP у плані за замовчуванням), профіль, LED і порти, покаже таблицю змін на підтвердження, заллє файли без потреби в SFTP, зробить 60-секундний тестовий прогін і лише після цього увімкне службу.
+Агент прожене read-only діагностику ([`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_router.sh)), локально на ПК підставить виробників за префіксом MAC із [`iot-oui.tsv`](.agents/skills/openwrt-owl/scripts/iot-oui.tsv) (нічого не відправляючи в інтернет), по черзі спитає про канарки (зі Static DHCP у плані за замовчуванням), профіль, LED, кнопку, опційні безкоштовні Telegram-сповіщення (напряму або через Cloudflare Worker + `/status`) і порти/хуки, покаже таблицю змін на підтвердження, заллє файли без потреби в SFTP, зробить 60-секундний тестовий прогін і лише після цього увімкне службу.
 
 ### Варіант 2: Вручну по SSH
 
-1. Передайте й установіть файли (`install.sh` за замовчуванням не чіпає кнопки; за потреби додайте `--button wps|rfkill|both|auto`):
+*(Спершу клонуйте або завантажте цей репозиторій. Якщо заходите на роутер за паролем `root`, а не за SSH-ключем, просто приберіть `-o BatchMode=yes` у командах нижче.)*
+
+1. Передайте й установіть файли (`install.sh` за замовчуванням не чіпає кнопки; за потреби додайте `--button wps|rfkill|both|auto`, а для опційних Telegram-сповіщень — `--with-notify` за інструкцією [`telegram-notifications.md`](.agents/skills/openwrt-owl/references/telegram-notifications.md)):
    ```sh
-   tar -C openwrt -cf - . | ssh -o BatchMode=yes root@<ROUTER_IP> 'mkdir -p /tmp/owl-pkg && tar -C /tmp/owl-pkg -xf - && sh /tmp/owl-pkg/install.sh && rm -rf /tmp/owl-pkg'
+   tar -C openwrt -cf - . | ssh -o BatchMode=yes root@<ROUTER_IP> 'umask 077 && rm -rf /tmp/owl-pkg && mkdir -m 700 /tmp/owl-pkg && tar -C /tmp/owl-pkg -xf - && sh /tmp/owl-pkg/install.sh; rc=$?; rm -rf /tmp/owl-pkg; exit $rc'
    ```
-   На Windows, якщо пайп `tar` не спрацює, скопіюйте папку через `scp -O -r openwrt root@<ROUTER_IP>:/tmp/owl-pkg` і запустіть на роутері `sh /tmp/owl-pkg/install.sh && rm -rf /tmp/owl-pkg`.
+   У Windows PowerShell зручніше використати legacy SCP (`scp -O`) замість пайпу `tar`:
+   ```powershell
+   ssh root@<ROUTER_IP> 'umask 077 && rm -rf /tmp/owl-pkg && mkdir -m 700 /tmp/owl-pkg'
+   scp -O -r openwrt/. root@<ROUTER_IP>:/tmp/owl-pkg/
+   ssh root@<ROUTER_IP> 'sh /tmp/owl-pkg/install.sh; rc=$?; rm -rf /tmp/owl-pkg; exit $rc'
+   ```
 
 2. Пропишіть ваші детектори 230 В та параметри (для `canary_ip` варто попередньо закріпити їм статичні адреси в `/etc/config/dhcp`):
    ```sh
@@ -72,7 +79,7 @@
 3. Перевірте конфіг і протестуйте роботу з 60-секундним автовідкатом:
    ```sh
    /usr/sbin/owld --check-config
-   mkdir -p /tmp/owl && touch /tmp/owl/deadman.armed
+   umask 077 && mkdir -m 700 -p /tmp/owl && touch /tmp/owl/deadman.armed
    (sleep 60; [ -f /tmp/owl/deadman.armed ] && /usr/sbin/owld --restore; rm -f /tmp/owl/deadman.armed) </dev/null >/dev/null 2>&1 &
    /usr/sbin/owld --test-owl
 
@@ -109,15 +116,29 @@ uci set owl.main.enabled='0' && uci commit owl
 
 ### Повністю видалити профіль з роутера
 
-Запустіть із ПК по SSH:
-```sh
-ssh -o BatchMode=yes root@<ROUTER_IP> 'sh -s -- --uninstall' < openwrt/install.sh
-```
-Ця команда зупиняє та вимикає сервіс, виконує `--restore`, повертає резервні копії штатних кнопок (`/etc/rc.button/*.orig`, якщо вони створювались), видаляє `/usr/sbin/owld`, `/etc/init.d/owl` та `/etc/config/owl`, чистить `/etc/sysupgrade.conf` і стирає `/tmp/owl`.
+#### Варіант 1: Через AI-скіл (найпростіше)
+Відкрийте репозиторій в редакторі/CLI та напишіть:
+> `Акуратно видали openwrt-owl з мого OpenWrt роутера root@192.168.1.1`
 
-Дві речі, які не чіпаються автоматично, якщо ви додавали їх окремо:
-- Ваші власні скрипти в `/etc/owl.d/` (`rm -rf /etc/owl.d/*`).
-- Статичні DHCP-прив’язки канарок у `/etc/config/dhcp` (перевірте через `uci show dhcp`, видаліть зайві `host` через `uci del dhcp.@host[N]` і зробіть `uci commit dhcp && /etc/init.d/dnsmasq reload`).
+Агент спершу проінспектує лише файли `openwrt-owl`, покаже на підтвердження точний план (що буде видалено/відновлено, а які ваші файли залишаться недоторканими), окремо запитає про Static DHCP-записи з міткою `owl_managed='1'`, виконає `--uninstall` і перевірить роботу Wi-Fi та `dnsmasq`.
+
+#### Варіант 2: Вручну по SSH
+*(Якщо заходите за паролем `root`, приберіть `-o BatchMode=yes`; додайте `--remove-dhcp`, щоб також прибрати Static DHCP-записи, створені скілом із міткою `owl_managed='1'`.)*
+
+- **Linux / macOS / Git Bash:**
+  ```sh
+  ssh -o BatchMode=yes root@<ROUTER_IP> 'sh -s -- --uninstall' < openwrt/install.sh
+  ```
+- **Windows PowerShell:**
+  ```powershell
+  Get-Content -Raw openwrt/install.sh | ssh root@<ROUTER_IP> 'sh -s -- --uninstall'
+  ```
+
+Ця команда зупиняє та вимикає сервіс, виконує `--restore`, повертає резервні або стокові `/rom` скрипти кнопок (лише якщо вони належать `openwrt-owl`), видаляє `/usr/sbin/owld`, `/etc/init.d/owl`, `/etc/config/owl`, `/etc/owl.d/owl-notify.sh`, `/etc/owl.d/notify.conf`, автозгенеровані рядки виклику `owl-notify.sh` у `/etc/owl.d/owl-{on,off}.sh` і запис `owl-notify.sh heartbeat` із cron, чистить `/etc/sysupgrade.conf` і стирає `/tmp/owl`.
+
+Дві речі користувача не чіпаються автоматично, якщо ви самі цього не попросите:
+- Будь-які ваші власні команди/скрипти в `/etc/owl.d/` (зберігаються разом із записом `/etc/owl.d` у `/etc/sysupgrade.conf`).
+- Статичні DHCP-прив’язки у `/etc/config/dhcp` (ваші власні записи не чіпаються ніколи; створені скілом записи з `owl_managed='1'` видаляються лише з `--remove-dhcp`).
 
 ### Видалити AI-скіл із ПК
 

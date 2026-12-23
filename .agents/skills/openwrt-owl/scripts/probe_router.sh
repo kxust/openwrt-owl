@@ -125,6 +125,37 @@ if [ -n "$missing_deps" ] || [ "$ubus_wl" = "0" ] || [ "$ping_w" = "0" ]; then
 	compat_st="warn"
 fi
 echo "compat_check=$compat_st wifi_cli=$wifi_cli ubus_wireless=$ubus_wl tar_present=$tar_ok ping_w=$ping_w missing=${missing_deps:-none}"
+https_cli="none"
+https_tls=0
+uclient_hdr=0
+if command -v uclient-fetch >/dev/null 2>&1; then
+	https_cli="uclient-fetch"
+	uclient-fetch --help 2>&1 | grep -q -- '--header' && uclient_hdr=1
+	_has_ustream=0
+	for _l in /usr/lib/libustream*.so* /lib/libustream*.so*; do
+		[ -e "$_l" ] && { _has_ustream=1; break; }
+	done
+	_has_ca=0
+	if [ -s /etc/ssl/certs/ca-certificates.crt ] || [ -s /etc/ssl/cert.pem ]; then
+		_has_ca=1
+	else
+		for _c in /etc/ssl/certs/*.crt /etc/ssl/certs/*.pem; do
+			[ -s "$_c" ] && { _has_ca=1; break; }
+		done
+	fi
+	[ "$_has_ustream" = "1" ] && [ "$_has_ca" = "1" ] && https_tls=1
+elif command -v curl >/dev/null 2>&1; then
+	https_cli="curl"
+	uclient_hdr=1
+	if [ -s /etc/ssl/certs/ca-certificates.crt ] || [ -s /etc/ssl/cert.pem ]; then
+		https_tls=1
+	else
+		for _c in /etc/ssl/certs/*.crt /etc/ssl/certs/*.pem; do
+			[ -s "$_c" ] && { https_tls=1; break; }
+		done
+	fi
+fi
+echo "https_client=$https_cli https_tls=$https_tls uclient_header=$uclient_hdr"
 
 if [ -d /overlay ]; then
 	ov_kb="$(df -k /overlay 2>/dev/null | awk 'END { print $(NF-2) + 0 }')"
@@ -150,7 +181,13 @@ if [ -r "$STATE_DIR/daemon.pid" ]; then
 	_opid="$(cat "$STATE_DIR/daemon.pid" 2>/dev/null || true)"
 	case "$_opid" in
 		''|*[!0-9]*) ;;
-		*) kill -0 "$_opid" 2>/dev/null && owl_running=1 ;;
+		*)
+			if [ "$_opid" -gt 1 ] && kill -0 "$_opid" 2>/dev/null; then
+				if [ ! -r "/proc/$_opid/cmdline" ] || tr '\000' ' ' < "/proc/$_opid/cmdline" 2>/dev/null | grep -q "owld"; then
+					owl_running=1
+				fi
+			fi
+			;;
 	esac
 fi
 legacy_eco=0
@@ -528,8 +565,15 @@ if command -v ubus >/dev/null 2>&1 && ubus list poe >/dev/null 2>&1; then
 else
 	echo "poe_ubus=0"
 fi
-usb_mounts=$(mount 2>/dev/null | grep -E '/dev/sd|/dev/nvme|/mnt/' || true)
-[ -n "$usb_mounts" ] && printf '%s\n' "$usb_mounts" | sed 's/^/usb_mount=/' || echo "usb_mount=none"
+usb_mounts="$(mount 2>/dev/null | grep -E '/dev/sd|/dev/nvme|/mnt/' || true)"
+if [ -n "$usb_mounts" ]; then
+	printf '%s\n' "$usb_mounts" | while IFS= read -r _um; do
+		_um_safe="$(printf '%s' "$_um" | tr -cd 'A-Za-z0-9 /_.:,()=-' | cut -c1-120)"
+		[ -n "$_um_safe" ] && printf 'usb_mount=%s\n' "$_um_safe"
+	done
+else
+	echo "usb_mount=none"
+fi
 for svc in transmission qbittorrent ksmbd samba4 minidlna; do
 	if [ -x "$ETC_DIR/init.d/$svc" ]; then
 		if "$ETC_DIR/init.d/$svc" enabled 2>/dev/null; then
@@ -570,6 +614,17 @@ if command -v uci >/dev/null 2>&1; then
 	')"
 fi
 
+neigh_all=""
+command -v ip >/dev/null 2>&1 && neigh_all="$(ip neigh show 2>/dev/null || true)"
+
+sanitize_probe_ip() {
+	case "$1" in
+		''|-*|*[!0-9a-fA-F.:]*|fe80:*|FE80:*) return 1 ;;
+		[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]) return 1 ;;
+	esac
+	printf '%s\n' "$1"
+}
+
 lookup_static_by_mac() {
 	printf '%s\n' "$static_hosts" | awk -F'|' -v m="$1" '$1 == m { print $2 "|" $3; exit }'
 }
@@ -585,8 +640,8 @@ lookup_lease_by_ip() {
 	awk -v ip="$1" '$3 == ip { print tolower($2) "|" $4; exit }' "$DHCP_LEASES" 2>/dev/null
 }
 lookup_neigh_ip_by_mac() {
-	command -v ip >/dev/null 2>&1 || return 0
-	ip neigh show 2>/dev/null | awk -v m="$1" '
+	[ -n "$neigh_all" ] || return 0
+	printf '%s\n' "$neigh_all" | awk -v m="$1" '
 		{
 			for(i=1;i<=NF;i++) if($i=="lladdr" && tolower($(i+1))==m) {
 				addr=$1
@@ -599,63 +654,121 @@ lookup_neigh_ip_by_mac() {
 	'
 }
 lookup_neigh_mac_by_ip() {
-	command -v ip >/dev/null 2>&1 || return 0
-	ip neigh show "$1" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="lladdr"){print tolower($(i+1)); exit}}'
+	[ -n "$neigh_all" ] || return 0
+	printf '%s\n' "$neigh_all" | awk -v ip="$1" '$1 == ip {for(i=1;i<=NF;i++) if($i=="lladdr"){print tolower($(i+1)); exit}}'
 }
 
-if [ -n "$static_hosts" ]; then
-	printf '%s\n' "$static_hosts" | while IFS='|' read -r sm si sn; do
-		sn="$(clean_host "${sn:-}")"
-		[ -n "$sm" ] && echo "static_host mac=$sm ip=${si:-none} name=${sn:-unknown}"
-	done
-else
-	echo "static_hosts=none"
-fi
+# Single-pass awk join for static hosts + 2.4 GHz / LAN candidates (avoids 60-90 per-device forks on MIPS)
+{
+	printf '__STATIC__\n'
+	[ -n "$static_hosts" ] && printf '%s\n' "$static_hosts"
+	printf '__NEIGH__\n'
+	[ -n "$neigh_all" ] && printf '%s\n' "$neigh_all"
+	printf '__LEASES__\n'
+	[ -r "$DHCP_LEASES" ] && cat "$DHCP_LEASES" 2>/dev/null || true
+} | awk -v macs_2g="$macs_2g" -v high_macs="$high_band_macs" '
+	function c_host(s) {
+		gsub(/[^A-Za-z0-9._-]/, "", s)
+		return substr(s, 1, 63)
+	}
+	function is_mac(m) {
+		return (m ~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/)
+	}
+	function c_ip(ip) {
+		if (ip == "" || ip ~ /^-/ || ip ~ /[^0-9a-fA-F.:]/ || tolower(ip) ~ /^fe80:/) return ""
+		return ip
+	}
+	$0 == "__STATIC__" { mode = 1; next }
+	$0 == "__NEIGH__"  { mode = 2; next }
+	$0 == "__LEASES__" { mode = 3; next }
+	mode == 1 && NF > 0 {
+		n = split($0, a, "|")
+		m = tolower(a[1]); si = (n >= 2 ? c_ip(a[2]) : ""); sn = (n >= 3 ? c_host(a[3]) : "")
+		if (m != "") {
+			if (!(m in st_seen)) {
+				st_seen[m] = 1
+				st_ip[m] = si
+				st_name[m] = sn
+			}
+			static_cnt++
+			printf "static_host mac=%s ip=%s name=%s\n", m, (si != "" ? si : "none"), (sn != "" ? sn : "unknown")
+		}
+		next
+	}
+	mode == 2 {
+		for (i = 1; i < NF; i++) {
+			if ($i == "lladdr") {
+				m = tolower($(i + 1))
+				addr = c_ip($1)
+				if (is_mac(m) && addr != "") {
+					if (index(addr, ":") == 0) {
+						if (!(m in n_v4)) n_v4[m] = addr
+					} else {
+						if (!(m in n_v6)) n_v6[m] = addr
+					}
+				}
+				break
+			}
+		}
+		next
+	}
+	mode == 3 && NF >= 3 {
+		m = tolower($2); lip = c_ip($3); lhn = (NF >= 4 ? $4 : "")
+		if (lhn == "*") lhn = ""
+		lhn = c_host(lhn)
+		if (is_mac(m)) {
+			if (!(m in ls_seen)) {
+				ls_seen[m] = 1
+				ls_ip[m] = lip
+				ls_name[m] = lhn
+			}
+			lease_order[++lease_n] = m
+			lease_row_ip[lease_n] = lip
+			lease_row_hn[lease_n] = lhn
+		}
+		next
+	}
+	END {
+		if (static_cnt == 0) print "static_hosts=none"
+		nh = split(high_macs, harr, /[[:space:]]+/)
+		for (i = 1; i <= nh; i++) if (harr[i] != "") is_high[tolower(harr[i])] = 1
 
-seen_cand=""
-for m in $macs_2g; do
-	case " $seen_cand " in *" $m "*) continue ;; esac
-	seen_cand="$seen_cand $m"
-	st_res="$(lookup_static_by_mac "$m")"
-	ls_res="$(lookup_lease_by_mac "$m")"
-	ip_c="${st_res%%|*}"
-	[ -z "$ip_c" ] && ip_c="${ls_res%%|*}"
-	[ -z "$ip_c" ] && ip_c="$(lookup_neigh_ip_by_mac "$m")"
-	case "$ip_c" in *[!0-9a-fA-F.:]*) ip_c="" ;; esac
-	hn="${st_res#*|}"
-	[ -z "$hn" ] && hn="${ls_res#*|}"
-	st_flag="no"; [ -n "${st_res%%|*}" ] && st_flag="yes"
-	[ "$hn" = "*" ] && hn=""
-	hn="$(clean_host "$hn")"
-	echo "candidate source=wifi_2g mac=$m ip=${ip_c:-unknown} hostname=${hn:-unknown} static_dhcp=$st_flag"
-done
-
-if [ -r "$DHCP_LEASES" ]; then
-	while read -r _exp lm lip lhn _cid; do
-		[ -n "$lm" ] || continue
-		lm="$(printf '%s' "$lm" | tr 'A-F' 'a-f')"
-		case "$lm" in
-			[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
-			*) continue ;;
-		esac
-		case "$lip" in *[!0-9a-fA-F.:]*) lip="" ;; esac
-		case " $high_band_macs $seen_cand " in
-			*" $lm "*) continue ;;
-		esac
-		seen_cand="$seen_cand $lm"
-		st_res="$(lookup_static_by_mac "$lm")"
-		st_flag="no"; [ -n "${st_res%%|*}" ] && st_flag="yes"
-		[ "$lhn" = "*" ] && lhn=""
-		lhn="$(clean_host "$lhn")"
-		echo "candidate source=dhcp_lan mac=$lm ip=${lip:-unknown} hostname=${lhn:-unknown} static_dhcp=$st_flag"
-	done < "$DHCP_LEASES"
-fi
+		n2 = split(macs_2g, m2arr, /[[:space:]]+/)
+		for (i = 1; i <= n2; i++) {
+			m = tolower(m2arr[i])
+			if (m == "" || (m in seen_cand)) continue
+			seen_cand[m] = 1
+			ip_c = (m in st_ip ? st_ip[m] : "")
+			if (ip_c == "" && (m in ls_ip)) ip_c = ls_ip[m]
+			if (ip_c == "" && (m in n_v4)) ip_c = n_v4[m]
+			if (ip_c == "" && (m in n_v6)) ip_c = n_v6[m]
+			hn = (m in st_name ? st_name[m] : "")
+			if (hn == "" && (m in ls_name)) hn = ls_name[m]
+			st_flag = ((m in st_ip) && st_ip[m] != "" ? "yes" : "no")
+			printf "candidate source=wifi_2g mac=%s ip=%s hostname=%s static_dhcp=%s\n", m, (ip_c != "" ? ip_c : "unknown"), (hn != "" ? hn : "unknown"), st_flag
+		}
+		for (i = 1; i <= lease_n; i++) {
+			m = lease_order[i]
+			if ((m in is_high) || (m in seen_cand)) continue
+			seen_cand[m] = 1
+			lip = lease_row_ip[i]
+			lhn = lease_row_hn[i]
+			st_flag = ((m in st_ip) && st_ip[m] != "" ? "yes" : "no")
+			printf "candidate source=dhcp_lan mac=%s ip=%s hostname=%s static_dhcp=%s\n", m, (lip != "" ? lip : "unknown"), (lhn != "" ? lhn : "unknown"), st_flag
+		}
+	}
+'
 
 if [ "$#" -gt 0 ]; then
 	echo "=== [CANARY_CHECK] ==="
+	cand_rows=""
 	for arg in "$@"; do
 		case "$arg" in
-			*[!0-9a-fA-F.:]*)
+			fe80:*|FE80:*)
+				echo "canary=$arg status=REJECT_LINK_LOCAL_IPV6"
+				continue
+				;;
+			''|-*|*[!0-9a-fA-F.:]*)
 				echo "canary=$arg status=INVALID_FORMAT"
 				continue
 				;;
@@ -689,28 +802,42 @@ if [ "$#" -gt 0 ]; then
 				fi
 				;;
 		esac
-
-		ping_ok=0
-		if [ -n "$ip" ]; then
-			case "$ip" in
-				*:*)
-					if command -v ping6 >/dev/null 2>&1; then
-						ping6 -c 3 -W 2 -q "$ip" >/dev/null 2>&1 && ping_ok=1 || true
-					else
-						ping -6 -c 3 -W 2 -q "$ip" >/dev/null 2>&1 && ping_ok=1 || true
-					fi
-					;;
-				*)
-					ping -c 3 -W 2 -q "$ip" >/dev/null 2>&1 && ping_ok=1 || true
-					;;
-			esac
-		fi
+		ip="$(sanitize_probe_ip "$ip" 2>/dev/null || true)"
 
 		on_high=0
 		if [ -n "$mac" ]; then
 			case " $high_band_macs " in
 				*" $mac "*) on_high=1 ;;
 			esac
+		fi
+		ppid=0
+		if [ -n "$ip" ]; then
+			case "$ip" in
+				*:*)
+					if command -v ping6 >/dev/null 2>&1; then
+						ping6 -c 3 -W 2 -q "$ip" >/dev/null 2>&1 &
+					else
+						ping -6 -c 3 -W 2 -q "$ip" >/dev/null 2>&1 &
+					fi
+					;;
+				*)
+					ping -c 3 -W 2 -q "$ip" >/dev/null 2>&1 &
+					;;
+			esac
+			ppid=$!
+		fi
+		cand_rows="$cand_rows ${arg}|${ip}|${mac}|${is_static}|${on_high}|${ppid}"
+	done
+	for row in $cand_rows; do
+		_r="$row"
+		arg="${_r%%|*}"; _r="${_r#*|}"
+		ip="${_r%%|*}"; _r="${_r#*|}"
+		mac="${_r%%|*}"; _r="${_r#*|}"
+		is_static="${_r%%|*}"; _r="${_r#*|}"
+		on_high="${_r%%|*}"; ppid="${_r#*|}"
+		ping_ok=0
+		if [ "$ppid" != "0" ]; then
+			wait "$ppid" 2>/dev/null && ping_ok=1 || true
 		fi
 		if [ "$on_high" = "1" ]; then
 			echo "canary=$arg ip=${ip:-none} mac=$mac static_dhcp=$is_static ping_ok=$ping_ok verdict=REJECT_ON_5G_OR_6G"
@@ -789,6 +916,7 @@ TMP_OUT="$(mktemp "${TMPDIR:-/tmp}/owl-probe.XXXXXX" 2>/dev/null || mktemp 2>/de
 	_fb="${TMPDIR:-/tmp}/owl-probe.$$.$(date +%s 2>/dev/null || echo 0)"
 	(set -C; : > "$_fb") && printf '%s' "$_fb"
 })"
+[ -n "$TMP_OUT" ] && [ -f "$TMP_OUT" ] && [ ! -L "$TMP_OUT" ] || { echo "Failed to create temporary file" >&2; exit 1; }
 trap 'rm -f "$TMP_OUT"' EXIT
 trap 'rm -f "$TMP_OUT"; exit 130' INT
 trap 'rm -f "$TMP_OUT"; exit 143' TERM

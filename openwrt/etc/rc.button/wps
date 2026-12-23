@@ -1,14 +1,8 @@
 #!/bin/sh
 # openwrt-owl button override handler (OpenWrt Low-power)
 
-[ "$ACTION" = "released" ] || exit 0
-
-case "${SEEN:-0}" in
-	*[!0-9]*|'') seen=0 ;;
-	*) seen="$SEEN" ;;
-esac
-
 STATE_DIR="${OWL_STATE_DIR:-/tmp/owl}"
+[ "$STATE_DIR" != "/" ] && STATE_DIR="${STATE_DIR%/}"
 OVR="$STATE_DIR/override"
 OVR_GRID="$STATE_DIR/override_grid"
 STATE_FILE="$STATE_DIR/state"
@@ -17,9 +11,15 @@ BTN_NAME="$(basename "$0")"
 ORIG_HANDLER="${OWL_ETC_DIR:-/etc}/rc.button/${BTN_NAME}.orig"
 ROM_HANDLER="${OWL_ROM_DIR:-/rom}/etc/rc.button/${BTN_NAME}"
 
+IS_ROOT=0
+[ "$(id -u 2>/dev/null)" = "0" ] && IS_ROOT=1
+
 pid_is_daemon() {
 	local p="$1"
-	[ -n "$p" ] || return 1
+	case "$p" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$p" -gt 1 ] || return 1
 	kill -0 "$p" 2>/dev/null || return 1
 	if [ -r "/proc/$p/cmdline" ]; then
 		tr '\000' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "owld" && return 0
@@ -28,28 +28,56 @@ pid_is_daemon() {
 	return 0
 }
 
-pid="$(cat "$PID_FILE" 2>/dev/null)"
-
-if [ "$seen" -gt 3 ] || ! pid_is_daemon "$pid"; then
+delegate_stock() {
 	if [ -x "$ORIG_HANDLER" ]; then
 		exec "$ORIG_HANDLER" "$@"
 	elif [ -x "$ROM_HANDLER" ] && ! grep -q "openwrt-owl" "$ROM_HANDLER" 2>/dev/null; then
 		exec "$ROM_HANDLER" "$@"
 	fi
 	exit 0
+}
+
+pid="$(cat "$PID_FILE" 2>/dev/null)"
+if ! pid_is_daemon "$pid"; then
+	delegate_stock "$@"
 fi
 
-umask 077
-if [ -L "$STATE_DIR" ]; then
-	exit 1
+[ "$ACTION" = "released" ] || exit 0
+
+case "${SEEN:-0}" in
+	*[!0-9]*|'') seen=0 ;;
+	*) seen="$SEEN" ;;
+esac
+
+if [ "$seen" -gt 3 ]; then
+	delegate_stock "$@"
 fi
-if [ -d "$STATE_DIR" ] && [ "$(id -u 2>/dev/null)" = "0" ]; then
-	if ! ls -ldn "$STATE_DIR" 2>/dev/null | awk 'NR==1 { exit ($3 == 0 ? 0 : 1) }'; then
-		exit 1
+
+_state_dir_ok() {
+	[ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] || return 1
+	if [ "$IS_ROOT" = "1" ]; then
+		ls -ldn "$STATE_DIR" 2>/dev/null | awk 'NR==1 { exit ($3 == 0 ? 0 : 1) }' || return 1
+	fi
+	return 0
+}
+
+umask 077
+if [ -e "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; then
+	if ! _state_dir_ok; then
+		if [ -L "$STATE_DIR" ] || [ ! -d "$STATE_DIR" ]; then
+			rm -f "$STATE_DIR" 2>/dev/null || exit 1
+		else
+			rm -rf "$STATE_DIR" 2>/dev/null || exit 1
+		fi
 	fi
 fi
-mkdir -p "$STATE_DIR" 2>/dev/null || exit 1
+if [ ! -d "$STATE_DIR" ]; then
+	mkdir -m 700 "$STATE_DIR" 2>/dev/null || mkdir -p "$STATE_DIR" 2>/dev/null || exit 1
+fi
 chmod 700 "$STATE_DIR" 2>/dev/null || true
+_state_dir_ok || exit 1
+[ ! -L "$OVR" ] || rm -f "$OVR" 2>/dev/null || exit 1
+
 cur_ovr="$(cat "$OVR" 2>/dev/null || echo AUTO)"
 cur_state="$(cat "$STATE_FILE" 2>/dev/null || echo NORMAL)"
 case "$cur_ovr:$cur_state" in

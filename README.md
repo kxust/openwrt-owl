@@ -4,7 +4,7 @@
 
 A lightweight BusyBox `ash` daemon (`owld` under `procd`) and AI agent skill for OpenWrt routers (`22.03`–`25.12+`, both `opkg` and `apk`). **openwrt-owl** (*OpenWrt Low-power*) cuts router idle power draw by **30–40%** during grid outages on UPS power without killing active Wi-Fi or writing runtime changes to flash.
 
-The OpenWrt package in [`openwrt/`](openwrt/) is `53.4 KiB` total (`45.0 KiB` installed; `owld` is `42.2 KiB`), has zero external dependencies (`jq` and `python` are not needed), uses under `1 MB` of RAM, and keeps all temporary runtime files under `/tmp/owl/`.
+The base runtime installed on the router is `~57 KiB` uncompressed (`~20 KiB` on compressed JFFS2 flash; `owld` itself is `~53 KiB`), has zero external dependencies (`jq` and `python` are not needed), uses under `1 MB` of RAM, and keeps all temporary runtime files under `/tmp/owl/` (`0700`). Optional free Telegram power alerts (`owl-notify.sh`: direct router → Telegram Bot API, or Cloudflare Workers Free Tier + allowlisted `/status` bot) add `~5 KiB` on JFFS2 only if enabled.
 
 ## Real-World Power Draw
 
@@ -30,7 +30,7 @@ When a blackout is confirmed:
 | `comfort` | On blackout confirm (~90s) | Never touched | Always on | Good if you need full 5/6 GHz speed or use different SSIDs on 2.4 and 5 GHz |
 | `aggressive` | On blackout confirm (~90s) | Off right away (~90s) | Always on | Maximum battery time from minute one |
 
-Physical button overrides (`--button`) are **off by default (`none`)**. If you want to toggle modes manually with `wps` or `rfkill`, short press (`<= 3s`) switches between Normal (`FORCE_NORMAL`) and Low-Power (`FORCE_OWL`) in RAM and holds your choice until canary grid status changes (`ONLINE <-> OFFLINE`), then automatically returns control to `AUTO`; holding it (`> 3s`) runs your original stock button script (`.orig`).
+Physical button overrides (`--button`) are **off by default (`none`)**. If you want to toggle modes manually with `wps` or `rfkill`, short press (`<= 3s`) switches between Normal (`FORCE_NORMAL`) and Low-Power (`FORCE_OWL`) in RAM and holds your choice until canary grid status changes (`ONLINE <-> OFFLINE`), then automatically returns control to `AUTO`; holding it (`> 3s`) runs your original stock button script (`.orig` or `/rom/etc/rc.button/<btn>`).
 
 ## Before You Set It Up
 
@@ -48,15 +48,22 @@ The repo includes a ready-to-use skill under [`.agents/skills/openwrt-owl/`](.ag
 Open the folder in your editor/CLI and send something like:
 > `Set up openwrt-owl on my OpenWrt router at root@192.168.1.1`
 
-The agent runs [`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_router.sh) in read-only mode, enriches local 2.4 GHz / LAN device vendors offline on your PC via [`iot-oui.tsv`](.agents/skills/openwrt-owl/scripts/iot-oui.tsv) (nothing is sent to external APIs), walks you through choosing canaries (with Static DHCP added to the plan by default), profile, LEDs, and optional port/USB/PoE hooks, shows the exact file/config plan for approval, deploys over SSH without needing SFTP, runs a 60-second rollback test, and only then enables the service.
+The agent runs [`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_router.sh) in read-only mode, enriches local 2.4 GHz / LAN device vendors offline on your PC via [`iot-oui.tsv`](.agents/skills/openwrt-owl/scripts/iot-oui.tsv) (nothing is sent to external APIs), walks you through choosing canaries (with Static DHCP added to the plan by default), profile, LEDs, button, optional free Telegram alerts (direct or Cloudflare Worker + `/status` bot), and optional port/USB/PoE hooks, shows the exact file/config plan for approval, deploys over SSH without needing SFTP, runs a 60-second rollback test, and only then enables the service.
 
 ### Option 2: Manual Install over SSH
 
-1. Copy and install files on the router (`install.sh` defaults to `--button none`; pass `--button wps|rfkill|both|auto` only if you want button control):
+*(Clone or download this repository first. Omit `-o BatchMode=yes` below if you sign in with a `root` password instead of SSH keys.)*
+
+1. Copy and install files on the router (`install.sh` defaults to `--button none`; pass `--button wps|rfkill|both|auto` if you want button control, and `--with-notify` if setting up optional Telegram alerts per [`telegram-notifications.md`](.agents/skills/openwrt-owl/references/telegram-notifications.md)):
    ```sh
-   tar -C openwrt -cf - . | ssh -o BatchMode=yes root@<ROUTER_IP> 'mkdir -p /tmp/owl-pkg && tar -C /tmp/owl-pkg -xf - && sh /tmp/owl-pkg/install.sh && rm -rf /tmp/owl-pkg'
+   tar -C openwrt -cf - . | ssh -o BatchMode=yes root@<ROUTER_IP> 'umask 077 && rm -rf /tmp/owl-pkg && mkdir -m 700 /tmp/owl-pkg && tar -C /tmp/owl-pkg -xf - && sh /tmp/owl-pkg/install.sh; rc=$?; rm -rf /tmp/owl-pkg; exit $rc'
    ```
-   On Windows, if piped `tar` complains, use `scp -O -r openwrt root@<ROUTER_IP>:/tmp/owl-pkg` instead and run `sh /tmp/owl-pkg/install.sh && rm -rf /tmp/owl-pkg` on the router.
+   On Windows PowerShell, use legacy SCP (`scp -O`) instead of piped `tar`:
+   ```powershell
+   ssh root@<ROUTER_IP> 'umask 077 && rm -rf /tmp/owl-pkg && mkdir -m 700 /tmp/owl-pkg'
+   scp -O -r openwrt/. root@<ROUTER_IP>:/tmp/owl-pkg/
+   ssh root@<ROUTER_IP> 'sh /tmp/owl-pkg/install.sh; rc=$?; rm -rf /tmp/owl-pkg; exit $rc'
+   ```
 
 2. Add your 230 V detectors and preferences in UCI (if you use `canary_ip`, give those devices static DHCP leases in `/etc/config/dhcp` first):
    ```sh
@@ -72,7 +79,7 @@ The agent runs [`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_rout
 3. Validate the config and run a 60-second test with automatic rollback:
    ```sh
    /usr/sbin/owld --check-config
-   mkdir -p /tmp/owl && touch /tmp/owl/deadman.armed
+   umask 077 && mkdir -m 700 -p /tmp/owl && touch /tmp/owl/deadman.armed
    (sleep 60; [ -f /tmp/owl/deadman.armed ] && /usr/sbin/owld --restore; rm -f /tmp/owl/deadman.armed) </dev/null >/dev/null 2>&1 &
    /usr/sbin/owld --test-owl
 
@@ -109,15 +116,29 @@ A simple router reboot also drops `/tmp/owl` and returns everything to its previ
 
 ### Completely uninstall from the router
 
-Run from your PC:
-```sh
-ssh -o BatchMode=yes root@<ROUTER_IP> 'sh -s -- --uninstall' < openwrt/install.sh
-```
-This stops and disables the service, runs `--restore`, restores any backed-up button script (`/etc/rc.button/*.orig`), removes `/usr/sbin/owld`, `/etc/init.d/owl`, and `/etc/config/owl`, cleans `/etc/sysupgrade.conf`, and deletes `/tmp/owl`.
+#### Option 1: Via the AI Skill (Recommended)
+Open this repository in your editor/CLI and ask:
+> `Uninstall openwrt-owl cleanly from my OpenWrt router at root@192.168.1.1`
 
-Two optional things aren't deleted automatically in case you want to keep them:
-- Custom hook scripts you placed in `/etc/owl.d/` (`rm -rf /etc/owl.d/*`).
-- Static DHCP leases you added to `/etc/config/dhcp` (check `uci show dhcp`, remove unwanted `host` blocks with `uci del dhcp.@host[N]`, then `uci commit dhcp && /etc/init.d/dnsmasq reload`).
+The agent inspects only `openwrt-owl` files first, shows an exact removal vs preserved-files plan for approval, asks separately whether to keep or remove any `owl_managed='1'` Static DHCP leases, runs `--uninstall`, and verifies Wi-Fi and `dnsmasq` afterwards.
+
+#### Option 2: Manually over SSH
+*(Omit `-o BatchMode=yes` if signing in with a `root` password; append `--remove-dhcp` to also remove Static DHCP leases tagged `owl_managed='1'` by the skill.)*
+
+- **Linux / macOS / Git Bash:**
+  ```sh
+  ssh -o BatchMode=yes root@<ROUTER_IP> 'sh -s -- --uninstall' < openwrt/install.sh
+  ```
+- **Windows PowerShell:**
+  ```powershell
+  Get-Content -Raw openwrt/install.sh | ssh root@<ROUTER_IP> 'sh -s -- --uninstall'
+  ```
+
+This stops and disables the service, runs `--restore`, restores any backed-up or stock `/rom` button script (only if it still belongs to `openwrt-owl`), removes `/usr/sbin/owld`, `/etc/init.d/owl`, `/etc/config/owl`, `/etc/owl.d/owl-notify.sh`, `/etc/owl.d/notify.conf`, auto-generated `owl-notify.sh` wrapper lines in `/etc/owl.d/owl-{on,off}.sh`, and any `owl-notify.sh heartbeat` cron entry, cleans `/etc/sysupgrade.conf`, and deletes `/tmp/owl`.
+
+Two user-owned things are preserved unless you explicitly ask to remove them:
+- Any custom commands/scripts you placed in `/etc/owl.d/` (kept along with `/etc/owl.d` in `/etc/sysupgrade.conf`).
+- Static DHCP leases in `/etc/config/dhcp` (pre-existing user leases are never touched; skill-created leases tagged `owl_managed='1'` are removed only with `--remove-dhcp`).
 
 ### Remove the AI agent skill
 
