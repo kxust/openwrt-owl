@@ -16,3 +16,13 @@ id = "REPLACE_WITH_KV_NAMESPACE_ID"
 NOTIFY_LANG = "en"
 # Seconds without heartbeat before UPS/WAN-down alert (660s = 11 min, tolerates 1 missed 5-min ping)
 HEARTBEAT_TIMEOUT_SEC = "660"
+# IANA timezone for DST-aware daily/weekly/monthly stats and scheduled reports (e.g. "Europe/Kyiv")
+TIMEZONE = "UTC"
+# Optional silent window in local time (e.g. "23:00-07:00"); uses Telegram disable_notification
+QUIET_HOURS = ""
+# Automatic scheduled reports inside the existing */5 cron ("1" = enabled, "0" = disabled)
+AUTO_DAILY_REPORT = "1"
+AUTO_WEEKLY_REPORT = "1"
+AUTO_MONTHLY_REPORT = "1"
+# Lifetime in seconds for HMAC-SHA256 signed Web Dashboard links (86400 = 24h; clamped 300..604800)
+DASHBOARD_TTL_SEC = "86400"

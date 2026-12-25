@@ -4,7 +4,7 @@
 
 A lightweight BusyBox `ash` daemon (`owld` under `procd`) and AI agent skill for OpenWrt routers (`22.03`–`25.12+`, both `opkg` and `apk`). **openwrt-owl** (*OpenWrt Low-power*) cuts router idle power draw by **30–40%** during grid outages on UPS power without killing active Wi-Fi or writing runtime changes to flash.
 
-The base runtime installed on the router is `~57 KiB` uncompressed (`~20 KiB` on compressed JFFS2 flash; `owld` itself is `~53 KiB`), has zero external dependencies (`jq` and `python` are not needed), uses under `1 MB` of RAM, and keeps all temporary runtime files under `/tmp/owl/` (`0700`). Optional free Telegram power alerts (`owl-notify.sh`: direct router → Telegram Bot API, or Cloudflare Workers Free Tier + allowlisted `/status` bot) add `~5 KiB` on JFFS2 only if enabled.
+The base runtime installed on the router is `~60 KiB` uncompressed (`~20 KiB` on compressed JFFS2 flash; `owld` itself is `~56 KiB`), has zero external dependencies (`jq` and `python` are not needed), uses under `1 MB` of RAM, and keeps all temporary runtime files under `/tmp/owl/` (`0700`). Optional free Telegram power alerts (`owl-notify.sh`: direct router → Telegram Bot API, or Cloudflare Workers Free Tier with an interactive Telegram menu, automatic daily/weekly/monthly reports, and a private HMAC-signed SVG Web Dashboard) add `~5 KiB` on JFFS2 only if enabled.
 
 ## Real-World Power Draw
 
@@ -32,6 +32,8 @@ When a blackout is confirmed:
 
 Physical button overrides (`--button`) are **off by default (`none`)**. If you want to toggle modes manually with `wps` or `rfkill`, short press (`<= 3s`) switches between Normal (`FORCE_NORMAL`) and Low-Power (`FORCE_OWL`) in RAM and holds your choice until canary grid status changes (`ONLINE <-> OFFLINE`), then automatically returns control to `AUTO`; holding it (`> 3s`) runs your original stock button script (`.orig` or `/rom/etc/rc.button/<btn>`).
 
+Optional free Telegram notifications ([`telegram-notifications.md`](.agents/skills/openwrt-owl/references/telegram-notifications.md)) support two zero-flash modes: **Direct Router → Telegram** (no third-party accounts) or **Cloudflare Workers Free Tier** (deployable automatically via Cloudflare REST API with Python 3, via Wrangler, or via the Cloudflare Dashboard) with dead-man's switch UPS-depletion alerts (`> 11 min`), live UPS autonomy estimates during blackouts, per-chat mute (`/notify`), per-chat daily/weekly/monthly auto-report toggles (`/reports`), per-chat quiet hours (`/quiet`), an interactive mobile Telegram menu, and a live auto-refreshing HMAC-signed SVG Web Dashboard with PNG/CSV export.
+
 ## Before You Set It Up
 
 If you want `smart` or `aggressive` to turn off 5/6 GHz cleanly:
@@ -48,7 +50,7 @@ The repo includes a ready-to-use skill under [`.agents/skills/openwrt-owl/`](.ag
 Open the folder in your editor/CLI and send something like:
 > `Set up openwrt-owl on my OpenWrt router at root@192.168.1.1`
 
-The agent runs [`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_router.sh) in read-only mode, enriches local 2.4 GHz / LAN device vendors offline on your PC via [`iot-oui.tsv`](.agents/skills/openwrt-owl/scripts/iot-oui.tsv) (nothing is sent to external APIs), walks you through choosing canaries (with Static DHCP added to the plan by default), profile, LEDs, button, optional free Telegram alerts (direct or Cloudflare Worker + `/status` bot), and optional port/USB/PoE hooks, shows the exact file/config plan for approval, deploys over SSH without needing SFTP, runs a 60-second rollback test, and only then enables the service.
+The agent runs [`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_router.sh) in read-only mode, enriches local 2.4 GHz / LAN device vendors offline on your PC via [`iot-oui.tsv`](.agents/skills/openwrt-owl/scripts/iot-oui.tsv) (nothing is sent to external APIs), walks you through choosing canaries (with Static DHCP added to the plan by default), profile, LEDs, button, optional free Telegram alerts (direct or Cloudflare Worker + interactive menu & Web SVG charts), and optional port/USB/PoE hooks, shows the exact file/config plan for approval, deploys over SSH without needing SFTP, runs a 60-second rollback test, and only then enables the service.
 
 ### Option 2: Manual Install over SSH
 
@@ -168,8 +170,9 @@ Works on **OpenWrt 22.03, 23.05, 24.10, 25.12, and newer snapshots** (`opkg` and
 Files:
 - [`openwrt/`](openwrt/) — daemon ([`owld`](openwrt/usr/sbin/owld)), init script ([`owl`](openwrt/etc/init.d/owl)), default UCI ([`owl`](openwrt/etc/config/owl)), button wrapper ([`wps`](openwrt/etc/rc.button/wps)), [`install.sh`](openwrt/install.sh), [`examples/`](openwrt/examples/).
 - [`docs/images/`](docs/images/) — USB power-meter photos.
-- [`.agents/skills/openwrt-owl/`](.agents/skills/openwrt-owl/SKILL.md) & [`.claude/skills/openwrt-owl/`](.claude/skills/openwrt-owl/SKILL.md) — Agent Skill and mirror.
-- [`.github/workflows/check-skills.yml`](.github/workflows/check-skills.yml) — CI checks for skill parity, `assets/` sync, and POSIX `sh -n` syntax.
+- [`.agents/skills/openwrt-owl/`](.agents/skills/openwrt-owl/SKILL.md) & [`.claude/skills/openwrt-owl/`](.claude/skills/openwrt-owl/SKILL.md) — Agent Skill and mirror (including [`templates/cloudflare-worker/`](.agents/skills/openwrt-owl/templates/cloudflare-worker/worker.js)).
+- [`tests/`](tests/) — automated test suites ([`run_tests.sh`](tests/run_tests.sh) for `owld`/installer/probe/notifier, [`test_worker.mjs`](tests/test_worker.mjs) for Cloudflare Worker & dashboard, [`check_repo.py`](tests/check_repo.py) for static/LF/parity checks).
+- [`.github/workflows/check-skills.yml`](.github/workflows/check-skills.yml) — CI pipeline running parity checks, `sh -n`, `shellcheck -s dash`, `node --check`, `tests/check_repo.py`, `tests/run_tests.sh`, and `tests/test_worker.mjs`.
 
 </details>
 

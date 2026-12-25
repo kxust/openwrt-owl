@@ -24,5 +24,5 @@ Use this guide when `probe_router.sh` reports `target=ath79`, `swconfig`, `tplin
 ## 4. Flash & Performance Hygiene
 - **Zero-Flash Runtime:** Keep `/overlay` free of repeated writes. All daemon state lives in `/tmp/owl`.
 - **Software Flow Offloading:** On `24.10.x` without SQM/mwan3, `option flow_offloading '1'` in `/etc/config/firewall` accelerates NAT on single-core QCA9563; avoid `flow_offloading_hw` on C6/A6 v2.
-- **Button Quirk (`wps` vs `rfkill`):** C6 v2 / A6 v2 rear Wi-Fi/WPS button may dispatch `wps` or `rfkill` depending on DTS/build. Check `/etc/rc.button/` in discovery output; `install.sh --button auto` automatically backs up `rfkill` to `rfkill.orig` if present.
+- **Button Quirk (`wps` vs `rfkill`):** C6 v2 / A6 v2 rear Wi-Fi/WPS button may dispatch `wps` or `rfkill` depending on DTS/build. Check `/etc/rc.button/` in discovery output; `install.sh --button auto` backs up customized scripts to `rfkill.orig` while delegating/restoring unmodified stock handlers directly from `/rom` without polluting `sysupgrade.conf`.
 - **2.4 GHz Comfort:** Keep identical SSID/PSK on 2.4 and 5 GHz, 20 MHz channel width (`HT20`) on channel `1`, `6`, or `11`, and non-DFS 5 GHz channel (`36–48`) to avoid 60s CAC delay on restore.

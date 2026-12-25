@@ -129,9 +129,11 @@ remove_sysupgrade_path() {
 	[ -f "$conf" ] || return 0
 	[ "$DRY_RUN" = "1" ] && { printf '[dry-run] sysupgrade.conf -= %s\n' "$p"; return 0; }
 	tmp="${conf}.tmp.$$"
-	grep -vxF "$p" "$conf" > "$tmp" 2>/dev/null || true
-	chmod 644 "$tmp" 2>/dev/null || true
-	mv -f "$tmp" "$conf"
+	if awk -v p="$p" '$0 != p { print }' "$conf" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$conf"; then
+		return 0
+	fi
+	rm -f "$tmp" 2>/dev/null || true
+	return 1
 }
 
 src_file() {
@@ -169,13 +171,13 @@ restore_button_handler() {
 	if [ -f "$dst" ] && grep -q "openwrt-owl" "$dst" 2>/dev/null; then
 		if [ -f "${dst}.orig" ]; then
 			run_cmd mv -f "${dst}.orig" "$dst"
-			remove_sysupgrade_path "/etc/rc.button/${btn}.orig"
+			remove_sysupgrade_path "/etc/rc.button/${btn}.orig" || true
 		elif [ -f "$rom_btn" ] && ! grep -q "openwrt-owl" "$rom_btn" 2>/dev/null; then
 			atomic_install_file "$rom_btn" "$dst" 755
 		else
 			run_cmd rm -f "$dst"
 		fi
-		remove_sysupgrade_path "/etc/rc.button/${btn}"
+		remove_sysupgrade_path "/etc/rc.button/${btn}" || true
 	fi
 }
 
@@ -285,10 +287,26 @@ cleanup_notify_hook_wrapper() {
 	' "$tmp"; then
 		rm -f "$tmp" "$hf" 2>/dev/null || true
 	elif sh -n "$tmp" 2>/dev/null; then
-		mode="755"
-		if ls -ln "$hf" 2>/dev/null | awk 'NR==1 && substr($1,5,6)=="------" { exit 0 } { exit 1 }'; then
-			mode="700"
-		fi
+		mode="$(ls -ln "$hf" 2>/dev/null | awk '
+			NR == 1 && length($1) >= 10 {
+				s = substr($1, 2, 9)
+				m = 0
+				for (i = 0; i < 3; i++) {
+					d = 0
+					if (substr(s, i*3+1, 1) == "r") d += 4
+					if (substr(s, i*3+2, 1) == "w") d += 2
+					c = substr(s, i*3+3, 1)
+					if (c == "x" || c == "s" || c == "t") d += 1
+					m = m * 10 + d
+				}
+				printf "%03d\n", m
+				exit
+			}
+		')"
+		case "$mode" in
+			[0-7][0-7][0-7]) ;;
+			*) mode="755" ;;
+		esac
 		chmod "$mode" "$tmp" 2>/dev/null || true
 		mv -f "$tmp" "$hf"
 	else
@@ -360,6 +378,15 @@ do_uninstall() {
 		run_cmd /usr/sbin/owld --restore || true
 	fi
 
+	# Remove openwrt-owl files first to reclaim ~80 KiB on /overlay before rewriting crontab/sysupgrade.conf
+	run_cmd rm -f \
+		"$ROOT_DIR/usr/sbin/owld" \
+		"$ROOT_DIR/etc/init.d/owl" \
+		"$ROOT_DIR/etc/config/owl" \
+		"$ROOT_DIR/etc/owl.d/owl-notify.sh" \
+		"$ROOT_DIR/etc/owl.d/notify.conf"
+	run_cmd rm -rf "$ROOT_DIR/tmp/owl"
+
 	for btn in wps rfkill; do
 		restore_button_handler "$btn"
 	done
@@ -385,29 +412,25 @@ do_uninstall() {
 			printf '[dry-run] %s/etc/crontabs/root -= owl-notify.sh heartbeat\n' "$ROOT_DIR"
 		else
 			tmp_cr="$ROOT_DIR/etc/crontabs/root.tmp.$$"
-			grep -v 'owl-notify.sh heartbeat' "$ROOT_DIR/etc/crontabs/root" > "$tmp_cr" 2>/dev/null || true
-			mv -f "$tmp_cr" "$ROOT_DIR/etc/crontabs/root"
+			if awk 'index($0, "owl-notify.sh heartbeat") == 0 { print }' "$ROOT_DIR/etc/crontabs/root" > "$tmp_cr" && mv -f "$tmp_cr" "$ROOT_DIR/etc/crontabs/root"; then
+				:
+			else
+				rm -f "$tmp_cr" 2>/dev/null || true
+			fi
 		fi
 	fi
 
-	run_cmd rm -f \
-		"$ROOT_DIR/usr/sbin/owld" \
-		"$ROOT_DIR/etc/init.d/owl" \
-		"$ROOT_DIR/etc/config/owl" \
-		"$ROOT_DIR/etc/owl.d/owl-notify.sh" \
-		"$ROOT_DIR/etc/owl.d/notify.conf"
 	cleanup_notify_hook_wrapper "$ROOT_DIR/etc/owl.d/owl-on.sh"
 	cleanup_notify_hook_wrapper "$ROOT_DIR/etc/owl.d/owl-off.sh"
-	run_cmd rm -rf "$ROOT_DIR/tmp/owl"
 
-	remove_sysupgrade_path "/usr/sbin/owld"
-	remove_sysupgrade_path "/etc/init.d/owl"
-	remove_sysupgrade_path "/etc/config/owl"
+	remove_sysupgrade_path "/usr/sbin/owld" || true
+	remove_sysupgrade_path "/etc/init.d/owl" || true
+	remove_sysupgrade_path "/etc/config/owl" || true
 	if [ -d "$ROOT_DIR/etc/owl.d" ] && [ -z "$(ls -A "$ROOT_DIR/etc/owl.d" 2>/dev/null || true)" ]; then
 		run_cmd rmdir "$ROOT_DIR/etc/owl.d" 2>/dev/null || true
-		remove_sysupgrade_path "/etc/owl.d"
+		remove_sysupgrade_path "/etc/owl.d" || true
 	elif [ ! -d "$ROOT_DIR/etc/owl.d" ]; then
-		remove_sysupgrade_path "/etc/owl.d"
+		remove_sysupgrade_path "/etc/owl.d" || true
 	fi
 
 	if [ "$REMOVE_DHCP" = "1" ] && { [ -z "$ROOT_DIR" ] || [ "${OWL_TEST_UCI:-0}" = "1" ]; }; then

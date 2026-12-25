@@ -117,12 +117,13 @@ urlencode_form() {
 _state_dir_ok() {
 	[ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] || return 1
 	if [ "$IS_ROOT" = "1" ]; then
-		ls -ldn "$STATE_DIR" 2>/dev/null | awk 'NR==1 { exit ($3 == 0 ? 0 : 1) }' || return 1
+		ls -ldn "$STATE_DIR" 2>/dev/null | awk 'NR==1 { seen=1; exit ($3 == 0 ? 0 : 1) } END { if (!seen) exit 1 }' || return 1
 	fi
 	return 0
 }
 
 ensure_state_dir() {
+	local parent
 	if [ -e "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; then
 		if ! _state_dir_ok; then
 			if [ -L "$STATE_DIR" ] || [ ! -d "$STATE_DIR" ]; then
@@ -132,18 +133,24 @@ ensure_state_dir() {
 			fi
 		fi
 	fi
-	if [ ! -d "$STATE_DIR" ]; then
-		mkdir -m 700 "$STATE_DIR" 2>/dev/null || mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+	if ! _state_dir_ok; then
+		parent="${STATE_DIR%/*}"
+		if [ -n "$parent" ] && [ "$parent" != "$STATE_DIR" ] && [ ! -d "$parent" ]; then
+			mkdir -p "$parent" 2>/dev/null || return 1
+		fi
+		mkdir -m 700 "$STATE_DIR" 2>/dev/null || return 1
 	fi
+	_state_dir_ok || return 1
 	chmod 700 "$STATE_DIR" 2>/dev/null || true
 	_state_dir_ok
 }
 
 load_notify_conf() {
-	local line k v
+	local line k v cr tab sq dq
 	[ -f "$CONF" ] && [ ! -L "$CONF" ] && [ -r "$CONF" ] || return 1
 	if ! ls -ln "$CONF" 2>/dev/null | awk -v root="$IS_ROOT" -v strict="${OWL_STRICT_PERMS:-0}" '
 		NR == 1 {
+			seen = 1
 			if (substr($1, 9, 1) == "w") exit 1
 			if (root == 1 || strict == 1) {
 				if (substr($1, 5, 6) != "------") exit 1
@@ -151,23 +158,63 @@ load_notify_conf() {
 			}
 			exit 0
 		}
+		END { if (!seen) exit 1 }
 	'; then
 		log_warn "Refusing to read $CONF (must be root-owned and chmod 600)"
 		return 1
 	fi
 
+	cr="$(printf '\r')"
+	tab="$(printf '\t')"
+	sq="'"
+	dq='"'
 	while IFS= read -r line || [ -n "$line" ]; do
-		line="${line%"$(printf '\r')"}"
-		line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//')"
+		line="${line%"$cr"}"
+		while :; do
+			case "$line" in
+				' '*|"$tab"*) line="${line#?}" ;;
+				*) break ;;
+			esac
+		done
 		case "$line" in
 			''|'#'*) continue ;;
 			*=*)
 				k="${line%%=*}"
 				v="${line#*=}"
-				k="$(printf '%s' "$k" | tr -d '[:space:]')"
+				while :; do
+					case "$k" in
+						*' '|*"$tab") k="${k%?}" ;;
+						*) break ;;
+					esac
+				done
+				while :; do
+					case "$v" in
+						' '*|"$tab"*) v="${v#?}" ;;
+						*) break ;;
+					esac
+				done
 				case "$v" in
-					"'"*"'") v="${v#?}"; v="${v%?}" ;;
-					'"'*'"') v="${v#?}"; v="${v%?}" ;;
+					"$sq"*)
+						v="${v#?}"
+						case "$v" in
+							*"$sq"*) v="${v%%"$sq"*}" ;;
+						esac
+						;;
+					"$dq"*)
+						v="${v#?}"
+						case "$v" in
+							*"$dq"*) v="${v%%"$dq"*}" ;;
+						esac
+						;;
+					*)
+						v="${v%%#*}"
+						while :; do
+							case "$v" in
+								*' '|*"$tab") v="${v%?}" ;;
+								*) break ;;
+							esac
+						done
+						;;
 				esac
 				case "$k" in
 					NOTIFY_MODE) NOTIFY_MODE="$v" ;;
@@ -317,11 +364,14 @@ http_post() {
 }
 
 send_direct_telegram() {
-	local msg="$1" retries="${2:-1}" enc_msg cid body url attempt pending="" failed
+	local msg="$1" retries="${2:-1}" enc_msg cid body url attempt pending="" failed chat_ids
 	is_valid_bot_token "$TG_BOT_TOKEN" || { log_warn "Invalid TG_BOT_TOKEN format"; return 1; }
-	for cid in $TG_CHAT_IDS; do
+	chat_ids="$(printf '%s' "$TG_CHAT_IDS" | tr ',' ' ')"
+	set -f
+	for cid in $chat_ids; do
 		is_valid_chat_id "$cid" && pending="${pending:+$pending }$cid"
 	done
+	set +f
 	[ -n "$pending" ] || { log_warn "Empty or invalid TG_CHAT_IDS"; return 1; }
 	enc_msg="$(printf '%s' "$msg" | urlencode_form)"
 	url="https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage"
@@ -510,9 +560,9 @@ if [ "$NOTIFY_MODE" = "telegram" ]; then
 	RETRIES=1
 	if [ "$NOTIFY_LANG" = "uk" ]; then
 		case "$EV:$REASON" in
-			on:outage)    MSG="⚡ ${ROUTER_NAME}: Світло зникло (220 В). Режим економії (${PROF}) активовано." ;;
+			on:outage)    MSG="⚡ ${ROUTER_NAME}: Світло зникло (230 В). Режим економії (${PROF}) активовано." ;;
 			off:recovery)
-				MSG="✅ ${ROUTER_NAME}: Світло повернулося (220 В). Звичайний режим відновлено."
+				MSG="✅ ${ROUTER_NAME}: Світло повернулося (230 В). Звичайний режим відновлено."
 				[ -n "$DUR_TXT" ] && MSG="${MSG}
 Не було світла: ${DUR_TXT}."
 				RETRIES=2

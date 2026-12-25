@@ -4,7 +4,7 @@
 
 Невеликий демон на BusyBox `ash` (`owld` під `procd`) та AI-скіл для роутерів під **OpenWrt `22.03`–`25.12+`** (`opkg` і `apk`). **openwrt-owl** (*OpenWrt Low-power*) під час зникнення світла й роботи від ДБЖ знижує споживання роутера на **30–40%** без втрати активного Wi-Fi та без записів у флеш-пам’ять.
 
-Базовий набір на роутері займає `~57 КіБ` без стиснення (`~20 КіБ` у стисненому JFFS2 на flash; сам `owld` — `~53 КіБ`), не потребує сторонніх пакетів на кшталт `jq` чи `python`, бере менше `1 МБ` RAM і зберігає всі робочі файли лише в `/tmp/owl/` (`0700`). Опційні безкоштовні Telegram-сповіщення (`owl-notify.sh`: напряму роутер → Telegram або через Cloudflare Workers Free Tier + закритий бот зі `/status`) додають `~5 КіБ` у JFFS2 лише за потреби.
+Базовий набір на роутері займає `~60 КіБ` без стиснення (`~20 КіБ` у стисненому JFFS2 на flash; сам `owld` — `~56 КіБ`), не потребує сторонніх пакетів на кшталт `jq` чи `python`, бере менше `1 МБ` RAM і зберігає всі робочі файли лише в `/tmp/owl/` (`0700`). Опційні безкоштовні Telegram-сповіщення (`owl-notify.sh`: напряму роутер → Telegram або через Cloudflare Workers Free Tier із інтерактивним меню, автозвітами за день/тиждень/місяць і приватним SVG Web-дашбордом) додають `~5 КіБ` у JFFS2 лише за потреби.
 
 ## Замір споживання на практиці
 
@@ -32,6 +32,8 @@
 
 Перехоплення фізичної кнопки (`--button`) **вимкнено за замовчуванням (`none`)**. За бажання його можна ввімкнути для `wps` або `rfkill`: коротке натискання (`<= 3 с`) перемикає між штатним (`FORCE_NORMAL`) та економним (`FORCE_OWL`) режимами в RAM і тримає вибір, доки не зміниться стан канарок (`ONLINE <-> OFFLINE`), після чого автоматично повертає керування в `AUTO`; довге натискання (`> 3 с`) викликає штатний скрипт кнопки (`.orig` або `/rom/etc/rc.button/<btn>`).
 
+Опційні безкоштовні Telegram-сповіщення ([`telegram-notifications.md`](.agents/skills/openwrt-owl/references/telegram-notifications.md)) працюють у двох zero-flash режимах: **напряму роутер → Telegram** (без сторонніх акаунтів) або **Cloudflare Workers Free Tier** (автодеплой через Cloudflare REST API на Python 3 без Node.js, через Wrangler або вручну в Cloudflare Dashboard) із детекцією розряду ДБЖ (`> 11 хв`), прогнозом залишку автономності під час блекауту, персональним вимкненням сповіщень (`/notify`), перемикачами автозвітів за день/тиждень/місяць (`/reports`), тихими годинами (`/quiet`), інтерактивним меню й живим HMAC-підписаним SVG Web-дашбордом з експортом PNG/CSV.
+
 ## Що варто перевірити до початку
 
 Якщо плануєте `smart` або `aggressive` із вимкненням 5/6 ГГц:
@@ -48,7 +50,7 @@
 Відкрийте репозиторій в інструменті та напишіть запит на зразок:
 > `Налаштуй openwrt-owl на моєму OpenWrt роутері root@192.168.1.1`
 
-Агент прожене read-only діагностику ([`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_router.sh)), локально на ПК підставить виробників за префіксом MAC із [`iot-oui.tsv`](.agents/skills/openwrt-owl/scripts/iot-oui.tsv) (нічого не відправляючи в інтернет), по черзі спитає про канарки (зі Static DHCP у плані за замовчуванням), профіль, LED, кнопку, опційні безкоштовні Telegram-сповіщення (напряму або через Cloudflare Worker + `/status`) і порти/хуки, покаже таблицю змін на підтвердження, заллє файли без потреби в SFTP, зробить 60-секундний тестовий прогін і лише після цього увімкне службу.
+Агент прожене read-only діагностику ([`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_router.sh)), локально на ПК підставить виробників за префіксом MAC із [`iot-oui.tsv`](.agents/skills/openwrt-owl/scripts/iot-oui.tsv) (нічого не відправляючи в інтернет), по черзі спитає про канарки (зі Static DHCP у плані за замовчуванням), профіль, LED, кнопку, опційні безкоштовні Telegram-сповіщення (напряму або через Cloudflare Worker + інтерактивне меню й SVG-графіки) і порти/хуки, покаже таблицю змін на підтвердження, заллє файли без потреби в SFTP, зробить 60-секундний тестовий прогін і лише після цього увімкне службу.
 
 ### Варіант 2: Вручну по SSH
 
@@ -168,8 +170,9 @@ uci set owl.main.enabled='0' && uci commit owl
 Файли:
 - [`openwrt/`](openwrt/) — демон ([`owld`](openwrt/usr/sbin/owld)), init-скрипт ([`owl`](openwrt/etc/init.d/owl)), UCI ([`owl`](openwrt/etc/config/owl)), кнопка ([`wps`](openwrt/etc/rc.button/wps)), [`install.sh`](openwrt/install.sh), [`examples/`](openwrt/examples/).
 - [`docs/images/`](docs/images/) — фото замірів споживання.
-- [`.agents/skills/openwrt-owl/`](.agents/skills/openwrt-owl/SKILL.md) та [`.claude/skills/openwrt-owl/`](.claude/skills/openwrt-owl/SKILL.md) — AI-скіл і його дзеркало.
-- [`.github/workflows/check-skills.yml`](.github/workflows/check-skills.yml) — CI-перевірки паритету скіла, `assets/` та синтаксису `sh -n`.
+- [`.agents/skills/openwrt-owl/`](.agents/skills/openwrt-owl/SKILL.md) та [`.claude/skills/openwrt-owl/`](.claude/skills/openwrt-owl/SKILL.md) — AI-скіл і його дзеркало (включно з [`templates/cloudflare-worker/`](.agents/skills/openwrt-owl/templates/cloudflare-worker/worker.js)).
+- [`tests/`](tests/) — автотести ([`run_tests.sh`](tests/run_tests.sh) для `owld`/інсталятора/зонда/нотифікатора, [`test_worker.mjs`](tests/test_worker.mjs) для Cloudflare Worker і дашборду, [`check_repo.py`](tests/check_repo.py) для статичних/LF/паритетних перевірок).
+- [`.github/workflows/check-skills.yml`](.github/workflows/check-skills.yml) — CI-пайплайн із перевірками паритету, `sh -n`, `shellcheck -s dash`, `node --check`, `tests/check_repo.py`, `tests/run_tests.sh` і `tests/test_worker.mjs`.
 
 </details>
 

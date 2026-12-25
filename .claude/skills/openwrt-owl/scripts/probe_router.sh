@@ -932,6 +932,10 @@ else
 	esac
 	ssh_rc=0
 	if [ "$USE_ASKPASS" = "1" ]; then
+		if [ -z "${SSH_ASKPASS:-}" ] && ! ( : < /dev/tty ) 2>/dev/null; then
+			echo "ERROR: --askpass requires an interactive TTY or SSH_ASKPASS (with SSH_ASKPASS_REQUIRE=force) set in the environment." >&2
+			exit 1
+		fi
 		# shellcheck disable=SC2086
 		emit_probe_script | ssh -o ConnectTimeout=8 -- "$TARGET" "sh -s --$SAFE_ARGS" > "$TMP_OUT" || ssh_rc=$?
 	else

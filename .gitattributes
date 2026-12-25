@@ -6,6 +6,10 @@
 *.button text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.toml text eol=lf
+*.py text eol=lf
 owl text eol=lf
 owld text eol=lf
 wps text eol=lf

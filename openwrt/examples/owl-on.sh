@@ -13,7 +13,7 @@ IS_ROOT=0
 _state_dir_ok() {
 	[ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] || return 1
 	if [ "$IS_ROOT" = "1" ]; then
-		ls -ldn "$STATE_DIR" 2>/dev/null | awk 'NR==1 { exit ($3 == 0 ? 0 : 1) }' || return 1
+		ls -ldn "$STATE_DIR" 2>/dev/null | awk 'NR==1 { seen=1; exit ($3 == 0 ? 0 : 1) } END { if (!seen) exit 1 }' || return 1
 	fi
 	return 0
 }
@@ -30,9 +30,14 @@ for svc in transmission minidlna samba4 ksmbd; do
 				fi
 			fi
 		fi
-		if [ ! -d "$STATE_DIR" ]; then
-			mkdir -m 700 "$STATE_DIR" 2>/dev/null || mkdir -p "$STATE_DIR" 2>/dev/null || exit 1
+		if ! _state_dir_ok; then
+			_parent="${STATE_DIR%/*}"
+			if [ -n "$_parent" ] && [ "$_parent" != "$STATE_DIR" ] && [ ! -d "$_parent" ]; then
+				mkdir -p "$_parent" 2>/dev/null || exit 1
+			fi
+			mkdir -m 700 "$STATE_DIR" 2>/dev/null || exit 1
 		fi
+		_state_dir_ok || exit 1
 		chmod 700 "$STATE_DIR" 2>/dev/null || true
 		_state_dir_ok || exit 1
 		[ ! -L "$LIST" ] || rm -f "$LIST" 2>/dev/null || exit 1

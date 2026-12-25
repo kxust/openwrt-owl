@@ -59,15 +59,23 @@ jobs:
       - name: Validate Cloudflare Worker JS & wrangler.toml + LF line endings
         run: |
           node --input-type=module --check < .agents/skills/openwrt-owl/templates/cloudflare-worker/worker.js
+          node --input-type=module --check < .agents/skills/openwrt-owl/templates/cloudflare-worker/dashboard.js
+          node --input-type=module --check < tests/test_worker.mjs
           python3 - <<'PY'
           import pathlib, sys, tomllib
           d = tomllib.loads(pathlib.Path(".agents/skills/openwrt-owl/templates/cloudflare-worker/wrangler.toml").read_text("utf-8"))
           assert d["triggers"]["crons"] == ["*/5 * * * *"], d
-          assert int(d["vars"]["HEARTBEAT_TIMEOUT_SEC"]) >= 180, d
+          v = d["vars"]
+          assert int(v["HEARTBEAT_TIMEOUT_SEC"]) >= 180, d
+          assert "TIMEZONE" in v and v["TIMEZONE"], d
+          assert "AUTO_DAILY_REPORT" in v, d
+          assert "AUTO_WEEKLY_REPORT" in v, d
+          assert "AUTO_MONTHLY_REPORT" in v, d
+          assert int(v["DASHBOARD_TTL_SEC"]) >= 300, d
           skill = pathlib.Path(".agents/skills/openwrt-owl/SKILL.md").read_text("utf-8").splitlines()
           assert len(skill) <= 500, f"SKILL.md too long: {len(skill)} lines"
           bad = []
-          for root in ("openwrt", ".agents", ".claude"):
+          for root in ("openwrt", ".agents", ".claude", "tests"):
               for p in pathlib.Path(root).rglob("*"):
                   if p.is_file() and b"\r\n" in p.read_bytes():
                       bad.append(str(p))
@@ -78,3 +86,9 @@ jobs:
           assert total < 100 * 1024, f"openwrt/ too large: {total}"
           print(f"CI static checks OK (openwrt/={total} bytes, SKILL.md={len(skill)} lines)")
           PY
+      - name: Run repository static checks (tests/check_repo.py)
+        run: python3 tests/check_repo.py
+      - name: Run POSIX shell test suite (tests/run_tests.sh)
+        run: sh tests/run_tests.sh
+      - name: Run Cloudflare Worker & Dashboard tests (tests/test_worker.mjs)
+        run: node tests/test_worker.mjs
