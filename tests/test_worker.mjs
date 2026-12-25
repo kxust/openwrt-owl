@@ -566,7 +566,8 @@ async function runTests() {
     });
     assert.equal(tgCalls.length, 1, "outage with bad future router ts must still alert");
     const stAfterFuture = JSON.parse(kv.store.get("router_state"));
-    assert.equal(stAfterFuture.last_event_ts, fakeNowSec, "future router ts must fall back to Worker nowSec");
+    assert.equal(stAfterFuture.last_event_ts, 0, "future router ts must be ignored instead of latching last_event_ts");
+    assert.equal(stAfterFuture.outage_since, fakeNowSec, "future router ts must fall back outage_since to Worker nowSec");
 
     advanceSec(120);
     tgCalls = [];
