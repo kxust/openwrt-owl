@@ -582,6 +582,7 @@ function defaultState() {
     outage_since: 0,
     ups_offline: false,
     ups_down_since: 0,
+    awaiting_post_boot_grid: false,
     open_interval: null,
     worker_origin: "",
     last_daily_report: "",
@@ -639,7 +640,12 @@ async function loadState(env) {
     }
     if (!st.open_interval) {
       if (st.ups_offline && st.ups_down_since > 0) {
-        st.open_interval = { type: "ups_down", start: st.ups_down_since, hold_sec: 0 };
+        st.open_interval = {
+          type: "ups_down",
+          start: st.ups_down_since,
+          hold_sec: 0,
+          dep: st.grid === "offline" || st.outage_since > 0,
+        };
       } else if (st.grid === "offline" && st.outage_since > 0) {
         st.open_interval = { type: "outage", start: st.outage_since, hold_sec: 0 };
       }
@@ -701,7 +707,7 @@ async function saveMonthEvents(env, monthStr, events) {
   return trimmed;
 }
 
-async function appendIntervalToHistory(env, tz, type, startSec, endSec, holdSec = 0) {
+async function appendIntervalToHistory(env, tz, type, startSec, endSec, holdSec = 0, depleted = false) {
   const sAll = Math.floor(Number(startSec) || 0);
   const eAll = Math.floor(Number(endSec) || 0);
   const writtenByMonth = Object.create(null);
@@ -720,10 +726,13 @@ async function appendIntervalToHistory(env, tz, type, startSec, endSec, holdSec 
       const existing = await loadMonthEvents(env, p.monthStr);
       const dup = existing.some((x) => x.t === type && x.s === cur && x.e === chunkEnd);
       if (!dup) {
-        const entry = { t: type, s: cur, e: chunkEnd };
-        if (type === "ups_down" && firstChunk && holdSec > 0) {
-          entry.hold = Math.floor(holdSec);
-        }
+        const entry = {
+          t: type,
+          s: cur,
+          e: chunkEnd,
+          ...(type === "ups_down" && firstChunk && holdSec > 0 ? { hold: Math.floor(holdSec) } : {}),
+          ...(type === "ups_down" && depleted ? { dep: 1 } : {}),
+        };
         existing.push(entry);
         writtenByMonth[p.monthStr] = await saveMonthEvents(env, p.monthStr, existing);
       } else {
@@ -769,6 +778,7 @@ function mergeLogicalOutages(rawIntervals, tz) {
         if (iv.hold && iv.hold > 0 && !last.hold_sec) {
           last.hold_sec = Math.floor(iv.hold);
         }
+        if (iv.dep) last.dep = true;
       }
       last.end = Math.max(last.end, iv.e);
       if (iv.open) last.open = true;
@@ -781,6 +791,7 @@ function mergeLogicalOutages(rawIntervals, tz) {
         outage_sec: iv.t === "outage" ? dur : 0,
         ups_down_sec: iv.t === "ups_down" ? dur : 0,
         ups_depleted: false,
+        dep: Boolean(iv.t === "ups_down" && iv.dep),
         hold_sec: iv.t === "ups_down" && iv.hold > 0 ? Math.floor(iv.hold) : 0,
       });
     }
@@ -788,12 +799,13 @@ function mergeLogicalOutages(rawIntervals, tz) {
   return merged.map((o) => {
     const sp = getTzParts(o.start, tz);
     const ep = getTzParts(o.end, tz);
-    // True UPS battery depletion requires a preceding grid outage (hold_sec > 0 or outage_sec > 0);
-    // standalone ups_down with hold_sec === 0 & outage_sec === 0 is a WAN/ISP drop or unbuffered offline period.
-    const upsDepleted = o.ups_down_sec > 0 && (o.hold_sec > 0 || o.outage_sec > 0);
+    // True UPS battery depletion requires a preceding grid outage (explicit dep flag, hold_sec > 0, or outage_sec > 0);
+    // standalone ups_down without any grid outage signal is a WAN/ISP drop or unbuffered offline period.
+    const upsDepleted = o.ups_down_sec > 0 && (o.dep || o.hold_sec > 0 || o.outage_sec > 0);
     const holdSec = upsDepleted ? (o.hold_sec > 0 ? o.hold_sec : o.outage_sec) : 0;
+    const { dep: _dep, ...rest } = o;
     return {
-      ...o,
+      ...rest,
       ups_depleted: upsDepleted,
       hold_sec: holdSec,
       duration_sec: Math.max(0, o.end - o.start),
@@ -856,6 +868,7 @@ function computeRangeStats({ startDateStr, endDateStr, st, events, nowSec, tz })
     s: Number(e.s),
     e: Number(e.e),
     hold: Number(e.hold) || 0,
+    dep: Boolean(e.dep),
     open: false,
   }));
   if (st.open_interval && st.open_interval.start > 0 && nowSec > st.open_interval.start) {
@@ -864,6 +877,7 @@ function computeRangeStats({ startDateStr, endDateStr, st, events, nowSec, tz })
       s: Math.floor(st.open_interval.start),
       e: nowSec,
       hold: Math.floor(st.open_interval.hold_sec || 0),
+      dep: Boolean(st.open_interval.dep),
       open: true,
     });
   }
@@ -918,6 +932,8 @@ function computeRangeStats({ startDateStr, endDateStr, st, events, nowSec, tz })
           type: seg.t,
           start_min: Number(((seg.s - dayStart) / 60).toFixed(2)),
           end_min: Number(((seg.e - dayStart) / 60).toFixed(2)),
+          start_hm: getTzParts(seg.s, tz).hm,
+          end_hm: seg.e >= dayEnd ? "24:00" : getTzParts(seg.e, tz).hm,
           start_ts: seg.s,
           end_ts: seg.e,
           open: seg.open,
@@ -1106,14 +1122,13 @@ async function buildStatsPayload(env, st, view, monthParam, nowSec, tz) {
 async function callTelegramApi(env, method, payload) {
   const botToken = env.TG_BOT_TOKEN || "";
   if (!botToken) return false;
+  const hasTimeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function";
   const opts = {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    ...(hasTimeout ? { signal: AbortSignal.timeout(8000) } : {}),
   };
-  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-    opts.signal = AbortSignal.timeout(8000);
-  }
   try {
     const resp = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, opts);
     return resp.ok;
@@ -1131,10 +1146,11 @@ async function getBotUsername(env) {
   }
   const botToken = env.TG_BOT_TOKEN || "";
   if (!botToken) return "";
-  const opts = { method: "GET" };
-  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-    opts.signal = AbortSignal.timeout(5000);
-  }
+  const hasTimeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function";
+  const opts = {
+    method: "GET",
+    ...(hasTimeout ? { signal: AbortSignal.timeout(5000) } : {}),
+  };
   try {
     const resp = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, opts);
     if (!resp.ok) return "";
@@ -1152,16 +1168,15 @@ async function getBotUsername(env) {
 
 async function sendTelegramMessage(env, chatId, text, threadId, extra = {}) {
   if (!chatId || !text) return false;
+  const hasThread = Boolean(threadId && /^[0-9]+$/.test(String(threadId)) && String(chatId).startsWith("-100"));
   const payload = {
     chat_id: chatId,
     text,
     parse_mode: "HTML",
     disable_web_page_preview: true,
     ...extra,
+    ...(hasThread ? { message_thread_id: Number(threadId) } : {}),
   };
-  if (threadId && /^[0-9]+$/.test(String(threadId)) && String(chatId).startsWith("-100")) {
-    payload.message_thread_id = Number(threadId);
-  }
   return callTelegramApi(env, "sendMessage", payload);
 }
 
@@ -1173,15 +1188,17 @@ async function editTelegramMessage(env, chatId, messageId, text, replyMarkup) {
     text,
     parse_mode: "HTML",
     disable_web_page_preview: true,
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
   };
-  if (replyMarkup) payload.reply_markup = replyMarkup;
   return callTelegramApi(env, "editMessageText", payload);
 }
 
 async function answerCallbackQuery(env, callbackQueryId, text = "") {
   if (!callbackQueryId) return false;
-  const payload = { callback_query_id: callbackQueryId };
-  if (text) payload.text = text;
+  const payload = {
+    callback_query_id: callbackQueryId,
+    ...(text ? { text } : {}),
+  };
   return callTelegramApi(env, "answerCallbackQuery", payload);
 }
 
@@ -1223,18 +1240,19 @@ async function broadcastAlerts(
 
 async function buildBroadcastMarkup(env, st, nowSec, lang) {
   const uk = lang === "uk";
-  const row = [{ text: uk ? "📊 Меню" : "📊 Menu", callback_data: "home" }];
+  const menuBtn = { text: uk ? "📊 Меню" : "📊 Menu", callback_data: "home" };
   const allowedUsers = parseIdSet(env.ALLOWED_USER_IDS);
+  let chartUrl = "";
   // Group privacy guard: never embed pre-signed URLs in broadcasts when ALLOWED_USER_IDS is set
   if (allowedUsers.size === 0 && st.worker_origin) {
     const tok = await signDashToken(env, nowSec);
     if (tok) {
-      row.push({
-        text: uk ? "📈 Графік" : "📈 Chart",
-        url: `${st.worker_origin}/dashboard?exp=${tok.exp}&sig=${tok.sig}`,
-      });
+      chartUrl = `${st.worker_origin}/dashboard?exp=${tok.exp}&sig=${tok.sig}`;
     }
   }
+  const row = chartUrl
+    ? [menuBtn, { text: uk ? "📈 Графік" : "📈 Chart", url: chartUrl }]
+    : [menuBtn];
   return { inline_keyboard: [row] };
 }
 
@@ -1674,12 +1692,18 @@ async function renderMenuView(env, st, action, chatId, allowedUsers, nowSec, tz,
     if (page >= totalPages) page = totalPages - 1;
     const slice = stats.logical_outages.slice(page * LOG_PAGE_SIZE, (page + 1) * LOG_PAGE_SIZE);
 
+    const holdLine =
+      u.avg_hold_sec > 0
+        ? uk
+          ? `\n• Тримає в середньому: <b>${formatHumanDuration(u.avg_hold_sec, lang)}</b> (макс. ${formatHumanDuration(u.max_hold_sec, lang)})`
+          : `\n• Average hold: <b>${formatHumanDuration(u.avg_hold_sec, lang)}</b> (max ${formatHumanDuration(u.max_hold_sec, lang)})`
+        : "";
     const upsBlock = uk
       ? u.depletions > 0
-        ? `<b>🔋 Автономність ДБЖ (30 дн)</b>\n• <b>${u.depletions} ${deplWord(u.depletions, lang)}</b> · офлайн разом: <b>${formatHumanDuration(u.total_ups_down_sec, lang)}</b>\n• Тримає в середньому: <b>${formatHumanDuration(u.avg_hold_sec, lang)}</b> (макс. ${formatHumanDuration(u.max_hold_sec, lang)})`
+        ? `<b>🔋 Автономність ДБЖ (30 дн)</b>\n• <b>${u.depletions} ${deplWord(u.depletions, lang)}</b> · офлайн разом: <b>${formatHumanDuration(u.total_ups_down_sec, lang)}</b>${holdLine}`
         : `<b>🔋 Автономність ДБЖ (30 дн)</b>\n• Розрядів не зафіксовано (офлайн: ${formatHumanDuration(u.total_ups_down_sec, lang)})`
       : u.depletions > 0
-      ? `<b>🔋 UPS Autonomy (30d)</b>\n• <b>${u.depletions} ${deplWord(u.depletions, lang)}</b> · total offline: <b>${formatHumanDuration(u.total_ups_down_sec, lang)}</b>\n• Average hold: <b>${formatHumanDuration(u.avg_hold_sec, lang)}</b> (max ${formatHumanDuration(u.max_hold_sec, lang)})`
+      ? `<b>🔋 UPS Autonomy (30d)</b>\n• <b>${u.depletions} ${deplWord(u.depletions, lang)}</b> · total offline: <b>${formatHumanDuration(u.total_ups_down_sec, lang)}</b>${holdLine}`
       : `<b>🔋 UPS Autonomy (30d)</b>\n• 0 depletions recorded (offline: ${formatHumanDuration(u.total_ups_down_sec, lang)})`;
 
     const logHeader = uk
@@ -1693,6 +1717,9 @@ async function renderMenuView(env, st, action, chatId, allowedUsers, nowSec, tz,
           const base = `${ico} <b>${shortDate(o.start_date)}</b>  <code>${o.start_hm}→${endTxt}</code> · <b>${formatHumanDuration(o.duration_sec, lang)}</b>`;
           if (o.ups_depleted && o.hold_sec > 0) {
             return `${base}\n   └ <i>${uk ? "ДБЖ тримав" : "UPS held"} ${formatHumanDuration(o.hold_sec, lang)}</i>`;
+          }
+          if (o.ups_depleted) {
+            return `${base}\n   └ <i>${uk ? "Сів ДБЖ" : "UPS depleted"}</i>`;
           }
           if (isWanOnly) {
             return `${base}\n   └ <i>${uk ? "Офлайн / WAN" : "WAN / Offline"}</i>`;
@@ -1989,13 +2016,15 @@ async function handleRouterEvent(request, env) {
 
   // If router was marked offline by dead-man's switch, close ups_down segment first
   let hadUpsOffline = false;
+  let upsDownStart = 0;
   const updatedByMonth = Object.create(null);
   if (st.ups_offline) {
     hadUpsOffline = true;
-    const downStart = st.open_interval && st.open_interval.type === "ups_down" ? st.open_interval.start : st.ups_down_since;
+    upsDownStart = st.open_interval && st.open_interval.type === "ups_down" ? st.open_interval.start : st.ups_down_since;
     const hold = st.open_interval && st.open_interval.hold_sec ? st.open_interval.hold_sec : 0;
-    if (downStart > 0 && nowSec > downStart) {
-      Object.assign(updatedByMonth, await appendIntervalToHistory(env, tz, "ups_down", downStart, nowSec, hold));
+    const prevDep = Boolean(st.open_interval && st.open_interval.type === "ups_down" && st.open_interval.dep);
+    if (upsDownStart > 0 && nowSec > upsDownStart) {
+      Object.assign(updatedByMonth, await appendIntervalToHistory(env, tz, "ups_down", upsDownStart, nowSec, hold, prevDep));
     }
     st.ups_offline = false;
     st.ups_down_since = 0;
@@ -2006,19 +2035,30 @@ async function handleRouterEvent(request, env) {
   const rEsc = escapeTgHtml(router);
   const pEsc = escapeTgHtml(profile);
   if (reason === "outage" && ev === "on") {
-    const duplicate = st.last_alert_grid === "offline";
-    const prevOnlineSec = st.grid === "online" && st.last_change_ts > 0 ? Math.max(0, nowSec - st.last_change_ts) : 0;
+    const prevGrid = st.grid;
+    const duplicate = !hadUpsOffline && st.last_alert_grid === "offline";
+    const prevOnlineSec = prevGrid === "online" && st.last_change_ts > 0 ? Math.max(0, nowSec - st.last_change_ts) : 0;
     const startTs = validEvTs > 0 ? Math.min(validEvTs, nowSec) : nowSec;
+    st.awaiting_post_boot_grid = false;
     st.grid = "offline";
     st.last_alert_grid = "offline";
     st.state = "OWL_STAGE1";
     if (!st.outage_since) st.outage_since = startTs;
     if (!st.open_interval || st.open_interval.type !== "outage") {
-      st.open_interval = { type: "outage", start: st.outage_since, hold_sec: 0 };
+      // Never reuse prior st.outage_since after closing ups_down or an already-offline segment (prevents overlapping/wiping ups_down in KV)
+      const segStart = hadUpsOffline || prevGrid === "offline" ? nowSec : st.outage_since;
+      st.open_interval = { type: "outage", start: segStart, hold_sec: 0 };
     }
-    if (!duplicate) st.last_change_ts = startTs;
+    if (!duplicate && !hadUpsOffline) st.last_change_ts = startTs;
     if (validEvTs > 0) st.last_event_ts = validEvTs;
-    if (!duplicate) {
+    if (hadUpsOffline) {
+      const downDurSec = upsDownStart > 0 && nowSec > upsDownStart ? nowSec - upsDownStart : 0;
+      const downTxt = downDurSec > 0 ? formatHumanDuration(downDurSec, lang) : "";
+      msg =
+        lang === "uk"
+          ? `🟠 <b>${rEsc}: Роутер знову онлайн (живлення від ДБЖ)</b>\nСвітла (230 В) ще немає.${downTxt ? `\nНе було зв'язку: <b>${downTxt}</b>` : ""}`
+          : `🟠 <b>${rEsc}: Router back online (running on UPS)</b>\nMains power (230V) is still OFF.${downTxt ? `\nOffline duration: <b>${downTxt}</b>` : ""}`;
+    } else if (!duplicate) {
       const upTxt = prevOnlineSec >= 60 ? formatHumanDuration(prevOnlineSec, lang) : "";
       msg =
         lang === "uk"
@@ -2028,6 +2068,7 @@ async function handleRouterEvent(request, env) {
   } else if (reason === "recovery" && ev === "off") {
     const duplicate = st.last_alert_grid === "online";
     const endTs = nowSec;
+    st.awaiting_post_boot_grid = false;
     if (st.open_interval && st.open_interval.start > 0 && endTs > st.open_interval.start) {
       Object.assign(
         updatedByMonth,
@@ -2037,7 +2078,8 @@ async function handleRouterEvent(request, env) {
           st.open_interval.type,
           st.open_interval.start,
           endTs,
-          st.open_interval.hold_sec || 0
+          st.open_interval.hold_sec || 0,
+          Boolean(st.open_interval.dep)
         )
       );
     } else if (!hadUpsOffline && durSec > 0 && endTs - durSec >= MIN_VALID_EPOCH) {
@@ -2126,20 +2168,25 @@ async function handleRouterHeartbeat(request, env) {
   const prevOutageSince = st.outage_since || 0;
   const downSince = st.open_interval && st.open_interval.type === "ups_down" ? st.open_interval.start : st.ups_down_since;
   const prevHold = st.open_interval && st.open_interval.hold_sec ? st.open_interval.hold_sec : 0;
+  const prevDep = Boolean(st.open_interval && st.open_interval.type === "ups_down" && st.open_interval.dep);
 
   if (wasDown) {
     if (downSince > 0 && nowSec > downSince) {
-      await appendIntervalToHistory(env, tz, "ups_down", downSince, nowSec, prevHold);
+      await appendIntervalToHistory(env, tz, "ups_down", downSince, nowSec, prevHold, prevDep);
     }
     st.open_interval = null;
   }
 
   const grid = params.get("grid");
+  const hadPendingPostBoot = Boolean(st.awaiting_post_boot_grid);
   if (grid === "online" || grid === "offline") {
+    st.awaiting_post_boot_grid = false;
     if (grid === "offline") {
       if (st.grid !== "offline" && !st.outage_since) st.outage_since = nowSec;
       if (!st.open_interval || st.open_interval.type !== "outage") {
-        st.open_interval = { type: "outage", start: st.outage_since || nowSec, hold_sec: 0 };
+        // After ups_down closes, start the new outage segment at nowSec (keep st.outage_since only for total blackout duration)
+        const segStart = wasDown || hadPendingPostBoot || st.grid === "offline" ? nowSec : st.outage_since || nowSec;
+        st.open_interval = { type: "outage", start: segStart, hold_sec: 0 };
         if (st.grid !== "offline") st.last_change_ts = nowSec;
       }
       if (wasDown) st.last_alert_grid = "offline";
@@ -2152,17 +2199,21 @@ async function handleRouterHeartbeat(request, env) {
           st.open_interval.type,
           st.open_interval.start,
           nowSec,
-          st.open_interval.hold_sec || 0
+          st.open_interval.hold_sec || 0,
+          Boolean(st.open_interval.dep)
         );
       }
       if (st.grid !== "online") st.last_change_ts = nowSec;
-      if (wasDown || st.grid !== "online" || st.last_alert_grid === "offline") {
+      if (wasDown || hadPendingPostBoot || st.grid !== "online" || st.last_alert_grid === "offline") {
         st.last_alert_grid = "online";
       }
       st.outage_since = 0;
       st.open_interval = null;
     }
     st.grid = grid;
+  } else if (wasDown) {
+    // Boot heartbeat fired before owld completed its first canary probe: wait for next confirmed grid reading
+    st.awaiting_post_boot_grid = true;
   }
 
   const stateVal = params.get("state");
@@ -2181,11 +2232,11 @@ async function handleRouterHeartbeat(request, env) {
   st.ups_down_since = 0;
   await saveState(env, st);
 
-  if (wasDown && hasUnmutedTargets(env, st.muted_chats)) {
-    const downDurSec = downSince > 0 && nowSec > downSince ? nowSec - downSince : 0;
+  if ((wasDown || (hadPendingPostBoot && (grid === "online" || grid === "offline"))) && hasUnmutedTargets(env, st.muted_chats)) {
+    const downDurSec = wasDown && downSince > 0 && nowSec > downSince ? nowSec - downSince : 0;
     const durTxt = downDurSec > 0 ? formatHumanDuration(downDurSec, lang) : "";
     const rEsc = escapeTgHtml(st.router || "OpenWrt");
-    const hadGridOutage = prevGrid === "offline" || prevOutageSince > 0 || prevHold > 0;
+    const hadGridOutage = prevGrid === "offline" || prevOutageSince > 0 || prevHold > 0 || prevDep;
     const totalOutageSec = hadGridOutage
       ? prevOutageSince > 0 && nowSec > prevOutageSince
         ? nowSec - prevOutageSince
@@ -2211,8 +2262,8 @@ async function handleRouterHeartbeat(request, env) {
     } else {
       msg =
         lang === "uk"
-          ? `🌐 <b>${rEsc}: Роутер знову онлайн</b> (зв'язок/ДБЖ відновлено).${durTxt ? `\nНе було зв'язку: <b>${durTxt}</b>` : ""}`
-          : `🌐 <b>${rEsc}: Router back online</b> (WAN/UPS restored).${durTxt ? `\nOffline duration: <b>${durTxt}</b>` : ""}`;
+          ? `🌐 <b>${rEsc}: Роутер знову онлайн</b> (зв'язок/ДБЖ відновлено; стан 230 В уточнюється).${durTxt ? `\nНе було зв'язку: <b>${durTxt}</b>` : ""}`
+          : `🌐 <b>${rEsc}: Router back online</b> (WAN/UPS restored; checking 230V mains status).${durTxt ? `\nOffline duration: <b>${durTxt}</b>` : ""}`;
     }
     await broadcastAlerts(env, msg, {
       useQuiet: true,
@@ -2569,6 +2620,9 @@ export default {
     // 1. Dead-man's switch: split open outage -> ups_down recording exact UPS battery hold time
     if (!st.ups_offline && nowSec - st.last_seen >= timeoutSec) {
       const splitTs = st.last_seen;
+      const wasGridOutage = Boolean(
+        (st.open_interval && st.open_interval.type === "outage") || st.grid === "offline"
+      );
       let holdSec = 0;
       if (st.open_interval && st.open_interval.type === "outage" && st.open_interval.start > 0 && splitTs > st.open_interval.start) {
         holdSec = splitTs - st.open_interval.start;
@@ -2576,7 +2630,7 @@ export default {
       }
       st.ups_offline = true;
       st.ups_down_since = splitTs;
-      st.open_interval = { type: "ups_down", start: splitTs, hold_sec: holdSec };
+      st.open_interval = { type: "ups_down", start: splitTs, hold_sec: holdSec, dep: wasGridOutage };
       if (holdSec >= 60) {
         st.ups_hold_samples = [...(st.ups_hold_samples || []), Math.floor(holdSec)].slice(-10);
       }

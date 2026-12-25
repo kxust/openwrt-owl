@@ -60,11 +60,11 @@ The agent runs [`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_rout
    ```sh
    tar -C openwrt -cf - . | ssh -o BatchMode=yes root@<ROUTER_IP> 'umask 077 && rm -rf /tmp/owl-pkg && mkdir -m 700 /tmp/owl-pkg && tar -C /tmp/owl-pkg -xf - && sh /tmp/owl-pkg/install.sh; rc=$?; rm -rf /tmp/owl-pkg; exit $rc'
    ```
-   On Windows PowerShell, use legacy SCP (`scp -O`) instead of piped `tar`:
+   On Windows PowerShell, use legacy SCP (`scp -O`) instead of piped `tar` (pass `openwrt` without trailing `/.` so Dropbear does not reject `.`):
    ```powershell
    ssh root@<ROUTER_IP> 'umask 077 && rm -rf /tmp/owl-pkg && mkdir -m 700 /tmp/owl-pkg'
-   scp -O -r openwrt/. root@<ROUTER_IP>:/tmp/owl-pkg/
-   ssh root@<ROUTER_IP> 'sh /tmp/owl-pkg/install.sh; rc=$?; rm -rf /tmp/owl-pkg; exit $rc'
+   scp -O -r openwrt root@<ROUTER_IP>:/tmp/owl-pkg/
+   ssh root@<ROUTER_IP> 'chmod -R go-rwx /tmp/owl-pkg && sh /tmp/owl-pkg/openwrt/install.sh; rc=$?; rm -rf /tmp/owl-pkg; exit $rc'
    ```
 
 2. Add your 230 V detectors and preferences in UCI (if you use `canary_ip`, give those devices static DHCP leases in `/etc/config/dhcp` first):
@@ -81,8 +81,8 @@ The agent runs [`probe_router.sh`](.agents/skills/openwrt-owl/scripts/probe_rout
 3. Validate the config and run a 60-second test with automatic rollback:
    ```sh
    /usr/sbin/owld --check-config
-   umask 077 && mkdir -m 700 -p /tmp/owl && touch /tmp/owl/deadman.armed
-   (sleep 60; [ -f /tmp/owl/deadman.armed ] && /usr/sbin/owld --restore; rm -f /tmp/owl/deadman.armed) </dev/null >/dev/null 2>&1 &
+   umask 077 && ([ -d /tmp/owl ] && [ ! -L /tmp/owl ] || { rm -rf /tmp/owl && mkdir -m 700 /tmp/owl; }) && touch /tmp/owl/deadman.armed || exit 1
+   (trap '' HUP; sleep 60; [ -f /tmp/owl/deadman.armed ] && /usr/sbin/owld --restore; rm -f /tmp/owl/deadman.armed) </dev/null >/dev/null 2>&1 &
    /usr/sbin/owld --test-owl
 
    # Once you confirm 2.4 GHz and LEDs behave as expected, disarm and restore:
@@ -133,7 +133,7 @@ The agent inspects only `openwrt-owl` files first, shows an exact removal vs pre
   ```
 - **Windows PowerShell:**
   ```powershell
-  Get-Content -Raw openwrt/install.sh | ssh root@<ROUTER_IP> 'sh -s -- --uninstall'
+  Get-Content -Raw openwrt/install.sh | ssh root@<ROUTER_IP> "tr -d '\r' | sh -s -- --uninstall"
   ```
 
 This stops and disables the service, runs `--restore`, restores any backed-up or stock `/rom` button script (only if it still belongs to `openwrt-owl`), removes `/usr/sbin/owld`, `/etc/init.d/owl`, `/etc/config/owl`, `/etc/owl.d/owl-notify.sh`, `/etc/owl.d/notify.conf`, auto-generated `owl-notify.sh` wrapper lines in `/etc/owl.d/owl-{on,off}.sh`, and any `owl-notify.sh heartbeat` cron entry, cleans `/etc/sysupgrade.conf`, and deletes `/tmp/owl`.

@@ -24,6 +24,7 @@ emit_probe_script() {
 	cat <<'REMOTE_EOF'
 #!/bin/sh
 SYS_LEDS="${OWL_SYS_LEDS:-/sys/class/leds}"
+DT_ROOT="${OWL_DT_ROOT:-/proc/device-tree}"
 SYS_NET="${OWL_SYS_NET:-/sys/class/net}"
 SYS_CPUFREQ="${OWL_SYS_CPUFREQ:-/sys/devices/system/cpu/cpufreq}"
 SYS_HWMON="${OWL_SYS_HWMON:-/sys/class/hwmon}"
@@ -40,6 +41,19 @@ clean_host() {
 
 clean_label() {
 	printf '%s' "${1:-}" | tr -cd 'A-Za-z0-9 _.+@:()-' | cut -c1-64
+}
+
+ssid_hash() {
+	[ -n "${1:-}" ] || { printf 'none\n'; return 0; }
+	if command -v md5sum >/dev/null 2>&1; then
+		printf '%s' "$1" | md5sum 2>/dev/null | cut -c1-8
+	elif command -v sha256sum >/dev/null 2>&1; then
+		printf '%s' "$1" | sha256sum 2>/dev/null | cut -c1-8
+	elif command -v cksum >/dev/null 2>&1; then
+		printf '%s' "$1" | cksum 2>/dev/null | awk '{print $1}'
+	else
+		printf 'none\n'
+	fi
 }
 
 resolve_bridge_port() {
@@ -277,7 +291,8 @@ if [ -r "$JSHN_SH" ] && command -v ubus >/dev/null 2>&1; then
 						json_select ..
 					fi
 					ssid_safe="$(clean_label "${ssid:-}")"
-					echo "  iface=$i ifname=${ifname:-none} mode=${mode:-?} ssid='${ssid_safe}' networks='$nets' wds=${wds:-0} mld=${mld:-none}"
+					ssid_h="$(ssid_hash "${ssid:-}")"
+					echo "  iface=$i ifname=${ifname:-none} mode=${mode:-?} ssid='${ssid_safe}' ssid_hash=${ssid_h} networks='$nets' wds=${wds:-0} mld=${mld:-none}"
 					if [ -n "$ifname" ]; then
 						macs=""
 						if command -v iw >/dev/null 2>&1; then
@@ -338,7 +353,7 @@ rt_devs=""
 wan_ifaces="wan wan6 wwan wwan6"
 wan_ports=""
 if command -v ip >/dev/null 2>&1; then
-	rt_default="$({ ip -4 route show default 2>/dev/null; ip -6 route show default 2>/dev/null; } || true)"
+	rt_default="$({ ip -4 route show default 2>/dev/null; ip -6 route show default 2>/dev/null; } | awk '$1 == "default"' || true)"
 	if [ -n "$rt_default" ]; then
 		printf '%s\n' "$rt_default" | sed 's/^/default_route=/'
 		rt_devs="$(printf '%s\n' "$rt_default" | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") printf "%s ", $(i + 1) }')"
@@ -521,13 +536,38 @@ if [ -d "$SYS_LEDS" ]; then
 		echo "led=$(basename "$l") trigger=${tr:-none} brightness=$br"
 	done
 	power_led_timer=0
-	for l in "$SYS_LEDS"/*power* "$SYS_LEDS"/*status*; do
-		[ -d "$l" ] || continue
-		if grep -qw "timer" "$l/trigger" 2>/dev/null; then
-			power_led_timer=1
-			break
-		fi
-	done
+	dt_led=""
+	if [ -r "$DT_ROOT/aliases/led-running" ]; then
+		dt_p="$(tr -d '\000\r\n' < "$DT_ROOT/aliases/led-running" 2>/dev/null)"
+		case "$dt_p" in
+			/*)
+				case "$dt_p" in
+					*..*) ;;
+					*)
+						if [ -r "${DT_ROOT}${dt_p}/label" ]; then
+							dt_lbl="$(tr -d '\000\r\n' < "${DT_ROOT}${dt_p}/label" 2>/dev/null)"
+							case "$dt_lbl" in
+								''|*/*|*..*) ;;
+								*) [ -d "$SYS_LEDS/$dt_lbl" ] && dt_led="$SYS_LEDS/$dt_lbl" ;;
+							esac
+						fi
+						;;
+				esac
+				;;
+		esac
+	fi
+	if [ -n "$dt_led" ] && grep -qw "timer" "$dt_led/trigger" 2>/dev/null; then
+		power_led_timer=1
+	fi
+	if [ "$power_led_timer" = "0" ]; then
+		for l in "$SYS_LEDS"/*power* "$SYS_LEDS"/*status* "$SYS_LEDS"/*:system "$SYS_LEDS"/*:sys; do
+			[ -d "$l" ] || continue
+			if grep -qw "timer" "$l/trigger" 2>/dev/null; then
+				power_led_timer=1
+				break
+			fi
+		done
+	fi
 	echo "power_led_timer=$power_led_timer"
 fi
 if [ -d "$ETC_DIR/rc.button" ]; then
@@ -752,7 +792,8 @@ lookup_neigh_mac_by_ip() {
 			if ((m in is_high) || (m in seen_cand)) continue
 			seen_cand[m] = 1
 			lip = lease_row_ip[i]
-			lhn = lease_row_hn[i]
+			lhn = (m in st_name ? st_name[m] : "")
+			if (lhn == "") lhn = lease_row_hn[i]
 			st_flag = ((m in st_ip) && st_ip[m] != "" ? "yes" : "no")
 			printf "candidate source=dhcp_lan mac=%s ip=%s hostname=%s static_dhcp=%s\n", m, (lip != "" ? lip : "unknown"), (lhn != "" ? lhn : "unknown"), st_flag
 		}

@@ -21,6 +21,8 @@ jobs:
           diff -q openwrt/examples/owl-notify.sh .agents/skills/openwrt-owl/assets/owl-notify.sh
       - name: Check POSIX shell syntax (sh -n)
         run: |
+          awk "/^[[:space:]]*cat <<'REMOTE_EOF'$/{f=1;next} /^REMOTE_EOF$/{f=0} f" .agents/skills/openwrt-owl/scripts/probe_router.sh > /tmp/probe_remote.sh
+          test -s /tmp/probe_remote.sh
           for f in \
             openwrt/usr/sbin/owld \
             openwrt/etc/init.d/owl \
@@ -29,7 +31,8 @@ jobs:
             openwrt/examples/owl-on.sh \
             openwrt/examples/owl-off.sh \
             openwrt/examples/owl-notify.sh \
-            .agents/skills/openwrt-owl/scripts/probe_router.sh
+            .agents/skills/openwrt-owl/scripts/probe_router.sh \
+            /tmp/probe_remote.sh
           do
             sh -n "$f"
           done
@@ -43,7 +46,8 @@ jobs:
             openwrt/examples/owl-on.sh \
             openwrt/examples/owl-off.sh \
             openwrt/examples/owl-notify.sh \
-            .agents/skills/openwrt-owl/scripts/probe_router.sh
+            .agents/skills/openwrt-owl/scripts/probe_router.sh \
+            /tmp/probe_remote.sh
       - name: Shellcheck warnings (advisory)
         continue-on-error: true
         run: |
@@ -55,7 +59,8 @@ jobs:
             openwrt/examples/owl-on.sh \
             openwrt/examples/owl-off.sh \
             openwrt/examples/owl-notify.sh \
-            .agents/skills/openwrt-owl/scripts/probe_router.sh
+            .agents/skills/openwrt-owl/scripts/probe_router.sh \
+            /tmp/probe_remote.sh
       - name: Validate Cloudflare Worker JS & wrangler.toml + LF line endings
         run: |
           node --input-type=module --check < .agents/skills/openwrt-owl/templates/cloudflare-worker/worker.js

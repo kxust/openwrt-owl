@@ -307,6 +307,13 @@ cat > "$MOCK_BIN/ping" <<'EOF'
 #!/bin/sh
 for last; do :; done
 [ -f "$OWL_TMP/ping_ok_$last" ] && exit 0
+if [ -f "$OWL_TMP/ping_slow_marker" ]; then
+	echo "$$" > "$OWL_TMP/ping_in_flight"
+	trap 'kill "$spid" 2>/dev/null || true; exit 1' TERM INT
+	sleep 6 &
+	spid=$!
+	wait "$spid" 2>/dev/null || true
+fi
 exit 1
 EOF
 
@@ -600,15 +607,37 @@ fi
 rm -f "$HWMON_VOLT_FILE"; HWMON_VOLT_FILE=""; HWMON_MIN_MV=0
 ( trap - EXIT; STOP_REQ=1; CANARY_IPS="192.0.0.1"; check_grid_online ) || { echo "FAIL: STOP_REQ=1 must abort check_grid_online safely as online" >&2; exit 1; }
 
-# Power LED selection priority: green:power must beat alphabetical amber:power
+# Power LED selection priority: green:power beats amber:power; :system / :sys & DT led-running supported
 mkdir -p "$MOCK_SYS/leds/amber:power"
 echo "none timer" > "$MOCK_SYS/leds/amber:power/trigger"
 echo "none [default-on] timer" > "$MOCK_SYS/leds/green:power/trigger"
 assert_eq "$(basename "$(find_power_led)")" "green:power" "find_power_led must prefer green:power over amber:power"
 rm -rf "$MOCK_SYS/leds/amber:power"
 
-# Test 3d: Wired down + ping up => online (0); both down => offline (1)
+mv "$MOCK_SYS/leds/green:power" "$TMP/green_power.saved"
+mkdir -p "$MOCK_SYS/leds/blue:system" "$MOCK_SYS/leds/white:custom_run"
+echo "none [default-on] timer" > "$MOCK_SYS/leds/blue:system/trigger"
+echo "none [default-on] timer" > "$MOCK_SYS/leds/white:custom_run/trigger"
+assert_eq "$(basename "$(find_power_led)")" "blue:system" "find_power_led must detect *:system LED"
+mkdir -p "$TMP/mock_dt/aliases" "$TMP/mock_dt/leds/led-0"
+printf '/leds/led-0\0' > "$TMP/mock_dt/aliases/led-running"
+printf 'white:custom_run\0' > "$TMP/mock_dt/leds/led-0/label"
+DT_ROOT="$TMP/mock_dt"
+assert_eq "$(basename "$(find_power_led)")" "white:custom_run" "find_power_led must prefer DeviceTree aliases/led-running"
+DT_ROOT="/proc/device-tree"
+rm -rf "$TMP/mock_dt" "$MOCK_SYS/leds/blue:system" "$MOCK_SYS/leds/white:custom_run"
+mv "$TMP/green_power.saved" "$MOCK_SYS/leds/green:power"
+
+# Verify load_config() resets scalar options (NUT_UPS, HWMON_VOLT_FILE, POWER_LED_NAME) on SIGHUP reload when removed from UCI
+NUT_UPS="stale@ups"
+HWMON_VOLT_FILE="/sys/class/hwmon/hwmon0/in0_input"
+POWER_LED_NAME="stale:power"
 load_config
+assert_eq "$NUT_UPS" "" "load_config must reset removed nut_ups on reload"
+assert_eq "$HWMON_VOLT_FILE" "" "load_config must reset removed hwmon_volt_file on reload"
+assert_eq "$POWER_LED_NAME" "" "load_config must reset removed power_led_name on reload"
+
+# Test 3d: Wired down + ping up => online (0); both down => offline (1)
 echo "port:2 link:down" > "$TMP/sw_port_2"
 touch "$TMP/ping_ok_192.168.1.50"
 check_grid_online || { echo "FAIL: alive canary IP should be online" >&2; exit 1; }
@@ -791,8 +820,10 @@ PATH="$TMP/uf_bin:$PATH" OWL_NOTIFY_SYNC=1 OWL_STATE_DIR="$MOCK_STATE" OWL_NOTIF
 grep -qE "^https://owl-notify.example.workers.dev/event\|Authorization: Bearer 0123456789abcdef0123456789abcdef\|event=on&reason=test&.*&router=TestRouter&ts=[0-9]+$" "$TMP/notify_http.log" || { echo "FAIL: Cloudflare Worker Bearer header event post with ts= failed" >&2; exit 1; }
 assert_eq "$(wc -l < "$TMP/uf_help_calls.log" | tr -d ' ')" "1" "uclient-fetch --help capability must be cached across retries"
 : > "$TMP/notify_http.log"
+printf 'ONLINE\n' > "$MOCK_STATE/grid"
 MOCK_NO_HEADER=1 PATH="$TMP/uf_bin:$PATH" OWL_NOTIFY_SYNC=1 OWL_STATE_DIR="$MOCK_STATE" OWL_NOTIFY_CONF="$TMP/notify_cf.conf" sh "$NOTIFY_SCR" heartbeat
 grep -q "https://owl-notify.example.workers.dev/heartbeat||grid=online&.*&token=0123456789abcdef0123456789abcdef" "$TMP/notify_http.log" || { echo "FAIL: Cloudflare Worker 22.03 POST-body token fallback failed" >&2; exit 1; }
+rm -f "$MOCK_STATE/grid"
 
 # Zero-fork /proc/sys/kernel/hostname fast-path + (none) fallback + curl -K - secret-free argv test
 cat > "$TMP/notify_host.conf" <<'EOF'
@@ -996,9 +1027,31 @@ cat > "$TMP/network_dump.json" <<'EOF'
   ]
 }
 EOF
-echo "default via 10.0.0.1 dev wan_vlan" > "$TMP/ip_route_default.txt"
+cat > "$TMP/ip_route_default.txt" <<'EOF'
+default via 10.0.0.1 dev wan_vlan
+192.168.50.0/24 dev br-guest proto kernel scope link src 192.168.50.1
+fe80::/64 dev eth2 proto kernel metric 256
+EOF
+mkdir -p "$MOCK_SYS/net/br-guest/brif"
+: > "$MOCK_SYS/net/br-guest/brif/eth2"
 load_config
 is_port_protected "eth3" || { echo "FAIL: ubus default route + 8021q named device must protect eth3" >&2; exit 1; }
+if is_port_protected "eth2"; then
+	echo "FAIL: BusyBox full routing table dump must NOT pollute auto_protected_ports with non-default eth2" >&2
+	exit 1
+fi
+case " $AUTO_PROTECTED_PORTS " in
+	*" eth2 "*|*" br-guest "*)
+		echo "FAIL: BusyBox full routing table dump must NOT add br-guest or eth2 to AUTO_PROTECTED_PORTS ($AUTO_PROTECTED_PORTS)" >&2
+		exit 1
+		;;
+esac
+PROBE_RT_OUT="$(sh "$PROBE" --local)"
+if printf '%s\n' "$PROBE_RT_OUT" | grep -E '^(default_route|wan_ports)=' | grep -qE 'br-guest|eth2'; then
+	echo "FAIL: probe_router must filter BusyBox ip route output to \$1 == default only" >&2
+	exit 1
+fi
+rm -rf "$MOCK_SYS/net/br-guest"
 
 # 3f-5: Dumb AP default route on br-lan must NOT sweep LAN ports (eth1/lan1)
 rm -f "$TMP/network_dump.json"
@@ -1056,23 +1109,30 @@ fi
 rm -rf "$MOCK_SYS/net/eth9" "$MOCK_SYS/net/eth8" "$TMP/ethtool_fiber_eth8" "$MOCK_STATE/ports.bak"
 : > "$TMP/ethtool_calls.log"
 
-# Form-parameter injection guard + FORCE_NORMAL override_grid=OFFLINE reporting in owl-notify.sh heartbeat
+# Form-parameter injection guard, cold-boot grid=unknown / warmup grid=offline, and FORCE_NORMAL override_grid=OFFLINE reporting in owl-notify.sh heartbeat
 cat > "$TMP/notify_inj.conf" <<'EOF'
 NOTIFY_MODE='cloudflare'
 CF_WORKER_URL='https://owl-notify.example.workers.dev'
 ROUTER_SECRET='0123456789abcdef0123456789abcdef'
 EOF
+rm -f "$MOCK_STATE/grid" "$MOCK_STATE/override" "$MOCK_STATE/override_grid"
 printf 'OWL_STAGE1&reason=outage\n' > "$MOCK_STATE/state"
 : > "$TMP/notify_http.log"
 PATH="$TMP/uf_bin:$PATH" OWL_NOTIFY_SYNC=1 OWL_STATE_DIR="$MOCK_STATE" OWL_NOTIFY_CONF="$TMP/notify_inj.conf" sh "$NOTIFY_SCR" heartbeat
-grep -q "grid=online&state=NORMAL&override=AUTO&" "$TMP/notify_http.log" || { echo "FAIL: owl-notify.sh must sanitize poisoned state file against form-parameter injection" >&2; exit 1; }
+grep -q "grid=unknown&state=NORMAL&override=AUTO&" "$TMP/notify_http.log" || { echo "FAIL: owl-notify.sh must sanitize poisoned state file and report grid=unknown when live grid is absent" >&2; exit 1; }
+printf 'NORMAL\n' > "$MOCK_STATE/state"
+printf 'OFFLINE\n' > "$MOCK_STATE/grid"
+: > "$TMP/notify_http.log"
+PATH="$TMP/uf_bin:$PATH" OWL_NOTIFY_SYNC=1 OWL_STATE_DIR="$MOCK_STATE" OWL_NOTIFY_CONF="$TMP/notify_inj.conf" sh "$NOTIFY_SCR" heartbeat
+grep -q "grid=offline&state=NORMAL&override=AUTO&" "$TMP/notify_http.log" || { echo "FAIL: heartbeat during 90s post-reboot warmup with live grid=OFFLINE must report grid=offline (not false online)" >&2; exit 1; }
+rm -f "$MOCK_STATE/grid"
 printf 'NORMAL\n' > "$MOCK_STATE/state"
 printf 'FORCE_NORMAL\n' > "$MOCK_STATE/override"
 printf 'OFFLINE\n' > "$MOCK_STATE/override_grid"
 : > "$TMP/notify_http.log"
 PATH="$TMP/uf_bin:$PATH" OWL_NOTIFY_SYNC=1 OWL_STATE_DIR="$MOCK_STATE" OWL_NOTIFY_CONF="$TMP/notify_inj.conf" sh "$NOTIFY_SCR" heartbeat
 grep -q "grid=offline&state=NORMAL&override=FORCE_NORMAL&" "$TMP/notify_http.log" || { echo "FAIL: heartbeat must report grid=offline when FORCE_NORMAL is active during real blackout" >&2; exit 1; }
-rm -f "$TMP/notify_inj.conf" "$TMP/notify_http.log" "$MOCK_STATE/state" "$MOCK_STATE/override" "$MOCK_STATE/override_grid"
+rm -f "$TMP/notify_inj.conf" "$TMP/notify_http.log" "$MOCK_STATE/state" "$MOCK_STATE/override" "$MOCK_STATE/override_grid" "$MOCK_STATE/grid"
 
 # Clean up Test 3f extras before Section 4
 rm -rf "$MOCK_SYS/net/lan1" "$MOCK_SYS/net/lan4" "$MOCK_SYS/net/lan4.100" "$MOCK_SYS/net/br-lan" "$MOCK_SYS/net/br-lan.2" "$MOCK_SYS/net/eth2" "$MOCK_SYS/net/eth3" \
@@ -1131,7 +1191,12 @@ sh "$INSTALLER" --root "$STAGE_ROOT" --button auto --with-notify >/dev/null
 [ -x "$STAGE_ROOT/etc/owl.d/owl-notify.sh" ] || { echo "FAIL: --with-notify must install /etc/owl.d/owl-notify.sh" >&2; exit 1; }
 [ -f "$STAGE_ROOT/etc/rc.button/rfkill.orig" ] || { echo "FAIL: rfkill.orig backup missing" >&2; exit 1; }
 grep -qxF "/usr/sbin/owld" "$STAGE_ROOT/etc/sysupgrade.conf" || { echo "FAIL: sysupgrade.conf missing daemon" >&2; exit 1; }
-# Re-installing with --button none must restore previously overridden rfkill button
+# In-place upgrade WITHOUT flags must preserve existing button handler AND refresh existing owl-notify.sh
+printf '#!/bin/sh\necho old_stale_notify\n' > "$STAGE_ROOT/etc/owl.d/owl-notify.sh"
+sh "$INSTALLER" --root "$STAGE_ROOT" >/dev/null
+grep -q "openwrt-owl" "$STAGE_ROOT/etc/rc.button/rfkill" || { echo "FAIL: plain in-place install.sh upgrade must NOT wipe existing button handler" >&2; exit 1; }
+grep -q "NOTIFY_MODE" "$STAGE_ROOT/etc/owl.d/owl-notify.sh" || { echo "FAIL: plain in-place install.sh upgrade must refresh existing owl-notify.sh" >&2; exit 1; }
+# Explicit --button none re-install must restore previously overridden rfkill button
 sh "$INSTALLER" --root "$STAGE_ROOT" --button none >/dev/null
 [ ! -e "$STAGE_ROOT/etc/rc.button/rfkill.orig" ] || { echo "FAIL: --button none re-install must restore and remove rfkill.orig" >&2; exit 1; }
 grep -q "orig" "$STAGE_ROOT/etc/rc.button/rfkill" || { echo "FAIL: --button none re-install did not restore original rfkill handler" >&2; exit 1; }
@@ -1274,6 +1339,34 @@ ROM_LP_OUT="$(ACTION=released SEEN=5 OWL_ROM_DIR="$STAGE_ROOT/rom" OWL_ETC_DIR="
 assert_eq "$ROM_LP_OUT" "rom_stock_wps" "long-press (>3s) without .orig must fall back to /rom/etc/rc.button/wps"
 ROM_PR_OUT="$(ACTION=pressed SEEN=0 OWL_ROM_DIR="$STAGE_ROOT/rom" OWL_ETC_DIR="$STAGE_ROOT/etc" OWL_STATE_DIR="$STAGE_ROOT/tmp/owl" sh "$STAGE_ROOT/etc/rc.button/wps")"
 assert_eq "$ROM_PR_OUT" "rom_stock_wps" "ACTION=pressed when owld is stopped must pass through to /rom stock handler"
+
+# Stock hostapd-common /rom/etc/rc.button/wps expects ACTION=pressed & BUTTON=wps; long-press (>3s) while owld runs must synthesize ACTION=pressed
+printf '#!/bin/sh\nif [ "$ACTION" = "pressed" ] && [ "$BUTTON" = "wps" ]; then echo wps_started; fi\n' > "$STAGE_ROOT/rom/etc/rc.button/wps"
+chmod 755 "$STAGE_ROOT/rom/etc/rc.button/wps"
+mkdir -p "$TMP/wps_live_state"
+printf '#!/bin/sh\nsleep 10\n' > "$TMP/fake_owld"
+chmod +x "$TMP/fake_owld"
+sh "$TMP/fake_owld" &
+_owld_fake_pid=$!
+printf '%s\n' "$_owld_fake_pid" > "$TMP/wps_live_state/daemon.pid"
+WPS_LP_OUT="$(ACTION=released SEEN=5 OWL_ROM_DIR="$STAGE_ROOT/rom" OWL_ETC_DIR="$STAGE_ROOT/etc" OWL_STATE_DIR="$TMP/wps_live_state" sh "$STAGE_ROOT/etc/rc.button/wps")"
+kill "$_owld_fake_pid" 2>/dev/null || true
+wait "$_owld_fake_pid" 2>/dev/null || true
+rm -rf "$TMP/wps_live_state" "$TMP/fake_owld"
+assert_eq "$WPS_LP_OUT" "wps_started" "long-press (>3s) on running owld must pass ACTION=pressed to pressed-only stock wps handler"
+printf '#!/bin/sh\necho rom_stock_wps\n' > "$STAGE_ROOT/rom/etc/rc.button/wps"
+chmod 755 "$STAGE_ROOT/rom/etc/rc.button/wps"
+
+# install.sh --button auto must ignore output Wi-Fi LEDs in /sys/kernel/debug/gpio and detect input rfkill pin
+cat > "$TMP/mock_gpio_debug" <<'EOF'
+ gpio-503 (                    |blue:wifi2g         ) out lo
+ gpio-504 (                    |green:wps           ) out hi ACTIVE LOW
+ gpio-505 (                    |rfkill              ) in  hi IRQ ACTIVE LOW
+EOF
+AUTO_GPIO_OUT="$(OWL_GPIO_DEBUG="$TMP/mock_gpio_debug" sh "$INSTALLER" --root "$STAGE_ROOT" --button auto --dry-run)"
+printf '%s\n' "$AUTO_GPIO_OUT" | grep -q "button=rfkill" || { echo "FAIL: --button auto must ignore out wifi/wps LEDs and pick in rfkill" >&2; exit 1; }
+rm -f "$TMP/mock_gpio_debug"
+
 sh "$INSTALLER" --root "$STAGE_ROOT" --uninstall >/dev/null
 grep -q "rom_stock_wps" "$STAGE_ROOT/etc/rc.button/wps" || { echo "FAIL: uninstall did not restore stock /rom wps button" >&2; exit 1; }
 
@@ -1339,6 +1432,21 @@ printf '%s\n' "$PROBE_OUT" | grep -q "compat_check=ok wifi_cli=iw ubus_wireless=
 printf '%s\n' "$PROBE_OUT" | grep -q "https_client=.* https_tls=[01] uclient_header=[01]" || { echo "FAIL: probe https capability check missing" >&2; exit 1; }
 printf '%s\n' "$PROBE_OUT" | grep -q "owl_installed=1 owl_running=0 legacy_eco_blackout=0" || { echo "FAIL: probe owl_installed check" >&2; exit 1; }
 printf '%s\n' "$PROBE_OUT" | grep -q "power_led_timer=1" || { echo "FAIL: probe power_led_timer check" >&2; exit 1; }
+printf '%s\n' "$PROBE_OUT" | grep -qE "iface=.*ssid_hash=[0-9a-f]+" || { echo "FAIL: probe wireless iface line must include ssid_hash" >&2; exit 1; }
+# Verify wired dhcp_lan client with '*' in dhcp.leases inherits name from Static DHCP
+cp "$TMP/uci_dhcp.txt" "$TMP/uci_dhcp.wired.bak"
+cp "$TMP/dhcp.leases" "$TMP/dhcp.leases.wired.bak"
+cat >> "$TMP/uci_dhcp.txt" <<'EOF'
+dhcp.@host[9]=host
+dhcp.@host[9].name='wired-nas'
+dhcp.@host[9].mac='aa:11:22:33:44:55'
+dhcp.@host[9].ip='192.168.1.90'
+EOF
+printf '1700000000 aa:11:22:33:44:55 192.168.1.90 * *\n' >> "$TMP/dhcp.leases"
+WIRED_OUT="$(sh "$PROBE" --local)"
+printf '%s\n' "$WIRED_OUT" | grep -q "candidate source=dhcp_lan mac=aa:11:22:33:44:55 ip=192.168.1.90 hostname=wired-nas static_dhcp=yes" || { echo "FAIL: dhcp_lan candidate must fall back to Static DHCP option name when lease hostname is '*'" >&2; exit 1; }
+mv -f "$TMP/uci_dhcp.wired.bak" "$TMP/uci_dhcp.txt"
+mv -f "$TMP/dhcp.leases.wired.bak" "$TMP/dhcp.leases"
 OWL_FUNCTIONS_SH="$TMP/missing_functions.sh" sh "$PROBE" --local | grep -q "compat_check=warn .*missing=functions.sh" || { echo "FAIL: probe compat_check missing functions.sh warn" >&2; exit 1; }
 printf '1700000000 88:99:aa:bb:cc:dd 192.168.1.77 evil\047;$(reboot) *\n' >> "$TMP/dhcp.leases"
 INJ_OUT="$(sh "$PROBE" --local)"
@@ -1510,6 +1618,66 @@ OWL_PROG="$TMP/mock_prog.sh" OWL_STATE_DIR="$MOCK_STATE" sh -c '. "$1"; service_
 assert_eq "$(cat "$TMP/init_restore_call.txt" 2>/dev/null || true)" "--restore" "service_stopped must run --restore for hooks_stopped_svcs"
 rm -f "$MOCK_STATE/hooks_stopped_svcs" "$TMP/init_restore_call.txt"
 
+# 6d: SIGTERM arriving during slow _ping_ip_list() in active blackout must NEVER send false off:recovery
+rm -f "$TMP/ping_ok_192.168.1.50" "$TMP/ping_slow_marker" "$TMP/ping_in_flight"
+: > "$TMP/sec6_hooks.log"
+sh "$DAEMON" --daemon &
+DPID3=$!
+j=0
+while [ "$(cat "$MOCK_STATE/state" 2>/dev/null)" != "OWL_STAGE1" ] && [ "$(cat "$MOCK_STATE/state" 2>/dev/null)" != "OWL_STAGE2" ] && [ "$j" -lt 25 ]; do
+	sleep 1
+	j=$((j + 1))
+done
+case "$(cat "$MOCK_STATE/state" 2>/dev/null)" in
+	OWL_STAGE1|OWL_STAGE2) ;;
+	*)
+		kill -TERM "$DPID3" 2>/dev/null || true
+		wait "$DPID3" || true
+		echo "FAIL: 6d daemon did not enter OWL_STAGE* during blackout (got '$(cat "$MOCK_STATE/state" 2>/dev/null)')" >&2
+		exit 1
+		;;
+esac
+assert_eq "$(cat "$MOCK_STATE/grid" 2>/dev/null || true)" "OFFLINE" "6d grid marker must be OFFLINE"
+grep -qx "on:outage" "$TMP/sec6_hooks.log" || { kill -TERM "$DPID3" 2>/dev/null || true; wait "$DPID3" || true; echo "FAIL: 6d daemon did not fire on:outage hook" >&2; exit 1; }
+: > "$TMP/ping_slow_marker"
+j=0
+while [ ! -f "$TMP/ping_in_flight" ] && [ "$j" -lt 20 ]; do
+	sleep 1
+	j=$((j + 1))
+done
+[ -f "$TMP/ping_in_flight" ] || { echo "FAIL: 6d ping did not enter in-flight state" >&2; kill -TERM "$DPID3" 2>/dev/null || true; wait "$DPID3" || true; exit 1; }
+kill -TERM "$DPID3"
+wait "$DPID3" || true
+rm -f "$TMP/ping_slow_marker" "$TMP/ping_in_flight"
+grep -qx "off:shutdown" "$TMP/sec6_hooks.log" || { echo "FAIL: 6d SIGTERM during blackout ping must fire off:shutdown" >&2; exit 1; }
+if grep -qx "off:recovery" "$TMP/sec6_hooks.log"; then
+	echo "FAIL: 6d SIGTERM during blackout ping must NEVER fire false off:recovery" >&2
+	exit 1
+fi
+[ ! -f "$MOCK_STATE/grid" ] || { echo "FAIL: 6d grid marker must be removed on SIGTERM" >&2; exit 1; }
+
+# 6e: Same SIGTERM-during-ping guard under FORCE_NORMAL + override_grid=OFFLINE
+echo "FORCE_NORMAL" > "$MOCK_STATE/override"
+echo "OFFLINE" > "$MOCK_STATE/override_grid"
+: > "$TMP/sec6_hooks.log"
+: > "$TMP/ping_slow_marker"
+sh "$DAEMON" --daemon &
+DPID4=$!
+j=0
+while [ ! -f "$TMP/ping_in_flight" ] && [ "$j" -lt 20 ]; do
+	sleep 1
+	j=$((j + 1))
+done
+[ -f "$TMP/ping_in_flight" ] || { echo "FAIL: 6e FORCE_NORMAL ping did not enter in-flight state" >&2; kill -TERM "$DPID4" 2>/dev/null || true; wait "$DPID4" || true; exit 1; }
+kill -TERM "$DPID4"
+wait "$DPID4" || true
+rm -f "$TMP/ping_slow_marker" "$TMP/ping_in_flight"
+if grep -qx "off:recovery" "$TMP/sec6_hooks.log"; then
+	echo "FAIL: 6e SIGTERM during FORCE_NORMAL ping must NEVER fire false off:recovery" >&2
+	exit 1
+fi
+touch "$TMP/ping_ok_192.168.1.50"
+
 echo "  [OK] Daemon SIGUSR1 + SIGTERM + PID_FILE + service_stopped lifecycle passed"
 
 echo "=== 7. Notifier (owl-notify.sh) & example owl-off.sh tests ==="
@@ -1556,7 +1724,10 @@ grep -q "Home%201" "$NOTIFY_LOG" || { echo "FAIL: '#' inside quoted ROUTER_NAME 
 chmod 644 "$NOTIFY_CONF"
 if ( umask 077; ls -ln "$NOTIFY_CONF" 2>/dev/null ) | awk 'NR==1 && substr($1,5,6)!="------" { exit 0 } { exit 1 }'; then
 	: > "$NOTIFY_LOG"
-	PATH="$NOTIFY_BIN:$PATH" OWL_STRICT_PERMS=1 OWL_NOTIFY_CONF="$NOTIFY_CONF" OWL_STATE_DIR="$NOTIFY_STATE" OWL_NOTIFY_SYNC=1 sh "$NOTIFY_SCR" test
+	if PATH="$NOTIFY_BIN:$PATH" OWL_STRICT_PERMS=1 OWL_NOTIFY_CONF="$NOTIFY_CONF" OWL_STATE_DIR="$NOTIFY_STATE" OWL_NOTIFY_SYNC=1 sh "$NOTIFY_SCR" test 2>/dev/null; then
+		echo "FAIL: owl-notify.sh SYNC_MODE=1 must exit non-zero on chmod 644 notify.conf" >&2
+		exit 1
+	fi
 	[ ! -s "$NOTIFY_LOG" ] || { echo "FAIL: owl-notify.sh must refuse chmod 644 notify.conf under strict perms" >&2; exit 1; }
 fi
 chmod 600 "$NOTIFY_CONF"
@@ -1600,6 +1771,45 @@ if [ "$NSYM_PRE" = "rwxr-xr-x" ]; then
 	assert_eq "$NSYM_POST" "rwxr-xr-x" "owl-notify.sh must NEVER chmod 700 a symlink target directory"
 fi
 rm -rf "$TMP/notify_sym_target" "$TMP/notify_sym_state"
-echo "  [OK] owl-notify.sh config/comma/strict-perms/cloudflare/symlink-guard & examples/owl-off.sh tests passed"
+
+# 7f: When uclient-fetch lacks TLS (OWL_UCLIENT_TLS=0), owl-notify.sh must fall back cleanly to curl -K -
+mkdir -p "$TMP/notls_bin"
+cat > "$TMP/notls_bin/uclient-fetch" <<'EOF'
+#!/bin/sh
+echo "FAIL_UCLIENT_NO_TLS" >&2
+exit 42
+EOF
+cat > "$TMP/notls_bin/curl" <<EOF
+#!/bin/sh
+cat > "$TMP/notls_curl_stdin.txt"
+exit 0
+EOF
+chmod +x "$TMP/notls_bin/uclient-fetch" "$TMP/notls_bin/curl"
+rm -f "$TMP/notls_curl_stdin.txt"
+PATH="$TMP/notls_bin:$PATH" OWL_UCLIENT_TLS=0 OWL_NOTIFY_CONF="$NOTIFY_CONF" OWL_STATE_DIR="$NOTIFY_STATE" OWL_NOTIFY_SYNC=1 sh "$NOTIFY_SCR" test
+grep -q '^header = "Authorization: Bearer 0123456789abcdef0123456789abcdef"$' "$TMP/notls_curl_stdin.txt" || { echo "FAIL: OWL_UCLIENT_TLS=0 must fall back from uclient-fetch to curl -K -" >&2; exit 1; }
+rm -rf "$TMP/notls_bin" "$TMP/notls_curl_stdin.txt"
+
+# 7g: SYNC_MODE=1 must exit non-zero and print safe diagnostic stderr (without leaking secrets) on delivery failure
+mkdir -p "$TMP/fail_http_bin"
+cat > "$TMP/fail_http_bin/uclient-fetch" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "--help" ] && { echo "  --header=HEADER"; exit 0; }
+exit 1
+EOF
+chmod +x "$TMP/fail_http_bin/uclient-fetch"
+FAIL_RC=0
+FAIL_ERR="$(PATH="$TMP/fail_http_bin:/usr/bin:/bin" OWL_NOTIFY_CONF="$NOTIFY_CONF" OWL_STATE_DIR="$NOTIFY_STATE" OWL_NOTIFY_SYNC=1 sh "$NOTIFY_SCR" test 2>&1)" || FAIL_RC=$?
+[ "$FAIL_RC" -ne 0 ] || { echo "FAIL: OWL_NOTIFY_SYNC=1 test must exit non-zero when HTTP POST fails" >&2; exit 1; }
+printf '%s\n' "$FAIL_ERR" | grep -q "delivery failed" || { echo "FAIL: OWL_NOTIFY_SYNC=1 failure must print diagnostic message to stderr" >&2; exit 1; }
+if printf '%s\n' "$FAIL_ERR" | grep -q "0123456789abcdef"; then
+	echo "FAIL: error diagnostic must NEVER leak ROUTER_SECRET to stderr" >&2
+	exit 1
+fi
+HB_FAIL_RC=0
+PATH="$TMP/fail_http_bin:/usr/bin:/bin" OWL_NOTIFY_CONF="$NOTIFY_CONF" OWL_STATE_DIR="$NOTIFY_STATE" OWL_NOTIFY_SYNC=1 sh "$NOTIFY_SCR" heartbeat 2>/dev/null || HB_FAIL_RC=$?
+[ "$HB_FAIL_RC" -ne 0 ] || { echo "FAIL: OWL_NOTIFY_SYNC=1 heartbeat must exit non-zero when HTTP POST fails" >&2; exit 1; }
+rm -rf "$TMP/fail_http_bin"
+echo "  [OK] owl-notify.sh config/comma/strict-perms/cloudflare/symlink/curl-fallback/sync-rc & examples/owl-off.sh tests passed"
 
 echo "ALL TESTS PASSED."

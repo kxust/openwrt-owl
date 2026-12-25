@@ -36,6 +36,7 @@ EVENT_GEN=""
 
 log_warn() {
 	logger -t owl-notify -p daemon.warn "$*" 2>/dev/null || true
+	[ "$SYNC_MODE" = "1" ] && printf 'owl-notify: %s\n' "$*" >&2 || true
 }
 
 is_uint() {
@@ -328,13 +329,25 @@ kill_prev_event_pid() {
 	fi
 }
 
+uclient_has_tls() {
+	if [ -n "${OWL_UCLIENT_TLS:-}" ]; then
+		[ "$OWL_UCLIENT_TLS" = "1" ]
+		return $?
+	fi
+	if [ -r /etc/openwrt_release ]; then
+		[ -e /lib/libustream-ssl.so ] || [ -e /usr/lib/libustream-ssl.so ]
+		return $?
+	fi
+	return 0
+}
+
 http_post() {
 	local url="$1" body="$2" bearer="${3:-}" body_file rc=1
 	ensure_state_dir || return 1
 	body_file="$(make_post_file)" || return 1
 	printf '%s' "$body" > "$body_file" || { rm -f "$body_file" 2>/dev/null || true; return 1; }
 
-	if command -v uclient-fetch >/dev/null 2>&1; then
+	if command -v uclient-fetch >/dev/null 2>&1 && uclient_has_tls; then
 		if [ -n "$bearer" ]; then
 			if uclient_supports_header; then
 				uclient-fetch -q -T 8 --header="Authorization: Bearer $bearer" --post-file="$body_file" -O /dev/null "$url" >/dev/null 2>&1 && rc=0
@@ -356,7 +369,7 @@ http_post() {
 				curl -fsS --max-time 8 -K - --data-binary "@$body_file" -o /dev/null >/dev/null 2>&1 && rc=0
 		fi
 	else
-		log_warn "No HTTPS client (uclient-fetch or curl) found"
+		log_warn "No HTTPS-capable client (uclient-fetch with libustream-ssl or curl) found"
 	fi
 
 	rm -f "$body_file" 2>/dev/null || true
@@ -400,6 +413,7 @@ send_direct_telegram() {
 		attempt=$((attempt + 1))
 		[ "$attempt" -le "$retries" ] && [ "$SYNC_MODE" != "1" ] && sleep $((attempt * 10))
 	done
+	log_warn "Telegram sendMessage delivery failed (check TG_BOT_TOKEN, TG_CHAT_IDS, TLS, or WAN)"
 	return 1
 }
 
@@ -426,6 +440,7 @@ send_cloudflare() {
 		attempt=$((attempt + 1))
 		[ "$attempt" -le "$retries" ] && [ "$SYNC_MODE" != "1" ] && sleep $((attempt * 10))
 	done
+	log_warn "Cloudflare Worker /${endpoint} delivery failed (check CF_WORKER_URL, ROUTER_SECRET, TLS, or WAN)"
 	return 1
 }
 
@@ -452,10 +467,13 @@ dispatch_bg() {
 	fi
 }
 
-load_notify_conf || exit 0
+load_notify_conf || { [ "$SYNC_MODE" = "1" ] && exit 1; exit 0; }
 case "$NOTIFY_MODE" in
 	telegram|cloudflare) ;;
-	*) exit 0 ;;
+	*)
+		[ "$SYNC_MODE" = "1" ] && { log_warn "Unsupported or disabled NOTIFY_MODE='$NOTIFY_MODE'"; exit 1; }
+		exit 0
+		;;
 esac
 
 if [ -z "$ROUTER_NAME" ]; then
@@ -480,6 +498,7 @@ if [ "$ACTION" = "heartbeat" ]; then
 	[ "$NOTIFY_MODE" = "cloudflare" ] || exit 0
 	cur_st="$(cat "$STATE_DIR/state" 2>/dev/null || echo NORMAL)"
 	cur_ovr="$(cat "$STATE_DIR/override" 2>/dev/null || echo AUTO)"
+	live_grid="$(cat "$STATE_DIR/grid" 2>/dev/null || true)"
 	case "$cur_st" in
 		NORMAL|OWL_STAGE1|OWL_STAGE2) ;;
 		*) cur_st="NORMAL" ;;
@@ -488,17 +507,29 @@ if [ "$ACTION" = "heartbeat" ]; then
 		AUTO|FORCE_OWL|FORCE_NORMAL) ;;
 		*) cur_ovr="AUTO" ;;
 	esac
-	grid="online"
-	case "$cur_st:$cur_ovr" in
-		OWL_STAGE1:AUTO|OWL_STAGE2:AUTO) grid="offline" ;;
-		*:FORCE_NORMAL|*:FORCE_OWL)
-			ovr_g="$(cat "$STATE_DIR/override_grid" 2>/dev/null || true)"
-			[ "$ovr_g" = "OFFLINE" ] && grid="offline"
+	grid="unknown"
+	case "$live_grid" in
+		ONLINE) grid="online" ;;
+		OFFLINE) grid="offline" ;;
+		UNKNOWN) grid="unknown" ;;
+		*)
+			case "$cur_st:$cur_ovr" in
+				OWL_STAGE1:AUTO|OWL_STAGE2:AUTO) grid="offline" ;;
+				*:FORCE_NORMAL|*:FORCE_OWL)
+					ovr_g="$(cat "$STATE_DIR/override_grid" 2>/dev/null || true)"
+					case "$ovr_g" in
+						OFFLINE) grid="offline" ;;
+						ONLINE) grid="online" ;;
+					esac
+					;;
+			esac
 			;;
 	esac
 	enc_r="$(printf '%s' "$ROUTER_NAME" | urlencode_form)"
 	hb_body="grid=${grid}&state=${cur_st}&override=${cur_ovr}&router=${enc_r}"
-	dispatch_bg "" send_cloudflare "heartbeat" "$hb_body" 0
+	rc=0
+	dispatch_bg "" send_cloudflare "heartbeat" "$hb_body" 0 || rc=$?
+	[ "$SYNC_MODE" = "1" ] && exit "$rc"
 	exit 0
 fi
 
@@ -555,6 +586,7 @@ if [ "$ACTION" = "event" ] && ensure_state_dir; then
 	[ -n "$EVENT_GEN" ] && EVENT_PIDFILE="$STATE_DIR/notify_event.pid"
 fi
 
+rc=0
 if [ "$NOTIFY_MODE" = "telegram" ]; then
 	MSG=""
 	RETRIES=1
@@ -585,13 +617,16 @@ Outage duration: ${DUR_TXT}."
 			*:test)       MSG="🧪 ${ROUTER_NAME}: openwrt-owl test notification (profile: ${PROF})." ;;
 		esac
 	fi
-	[ -n "$MSG" ] && dispatch_bg "$EVENT_PIDFILE" send_direct_telegram "$MSG" "$RETRIES"
+	if [ -n "$MSG" ]; then
+		dispatch_bg "$EVENT_PIDFILE" send_direct_telegram "$MSG" "$RETRIES" || rc=$?
+	fi
 elif [ "$NOTIFY_MODE" = "cloudflare" ]; then
 	RETRIES=1
 	[ "$REASON" = "recovery" ] && RETRIES=2
 	enc_r="$(printf '%s' "$ROUTER_NAME" | urlencode_form)"
 	ev_body="event=${EV}&reason=${REASON}&profile=${PROF}&duration_sec=${DUR_SEC}&router=${enc_r}"
-	dispatch_bg "$EVENT_PIDFILE" send_cloudflare "event" "$ev_body" "$RETRIES"
+	dispatch_bg "$EVENT_PIDFILE" send_cloudflare "event" "$ev_body" "$RETRIES" || rc=$?
 fi
 
+[ "$SYNC_MODE" = "1" ] && exit "$rc"
 exit 0

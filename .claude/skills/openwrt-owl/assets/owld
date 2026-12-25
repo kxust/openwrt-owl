@@ -7,6 +7,7 @@ VERSION="1.0.0"
 STATE_DIR="${OWL_STATE_DIR:-/tmp/owl}"
 [ "$STATE_DIR" != "/" ] && STATE_DIR="${STATE_DIR%/}"
 SYS_LEDS="${OWL_SYS_LEDS:-/sys/class/leds}"
+DT_ROOT="${OWL_DT_ROOT:-/proc/device-tree}"
 SYS_NET="${OWL_SYS_NET:-/sys/class/net}"
 SYS_CPUFREQ="${OWL_SYS_CPUFREQ:-/sys/devices/system/cpu/cpufreq}"
 PROC_UPTIME="${OWL_PROC_UPTIME:-/proc/uptime}"
@@ -25,6 +26,7 @@ LOCK_DIR="$STATE_DIR/.lock"
 PID_FILE="$STATE_DIR/daemon.pid"
 OVR_FILE="$STATE_DIR/override"
 OVR_GRID_FILE="$STATE_DIR/override_grid"
+GRID_FILE="$STATE_DIR/grid"
 LED_BAK="$STATE_DIR/leds.bak"
 RADIOS_DOWN_FILE="$STATE_DIR/radios_down"
 PORTS_BAK="$STATE_DIR/ports.bak"
@@ -338,6 +340,25 @@ _cb_protected_port() {
 
 load_config() {
 	local val
+	ENABLED=0
+	PROFILE="smart"
+	POLL_INTERVAL=30
+	OUTAGE_CYCLES=3
+	RECOVERY_CYCLES=1
+	TRAFFIC_THRESHOLD_KBPS=500
+	IDLE_MINUTES=4
+	ALLOW_VLAN_MISMATCH=0
+	SW_DEV="switch0"
+	NUT_UPS=""
+	HWMON_VOLT_FILE=""
+	HWMON_MIN_MV=0
+	MANAGE_LEDS=1
+	POWER_LED_HEARTBEAT=0
+	POWER_LED_NAME=""
+	DOWNSHIFT_2500M=0
+	DOWNSHIFT_SPEED=1000
+	MANAGE_CPUFREQ=1
+	DEBUG=0
 	CANARY_IPS=""
 	CANARY_MACS=""
 	CANARY_SW_PORTS=""
@@ -883,33 +904,72 @@ check_grid_online() {
 	return 1
 }
 
+dt_running_led() {
+	local alias_file="$DT_ROOT/aliases/led-running" dt_path lbl
+	[ -r "$alias_file" ] || return 1
+	dt_path="$(tr -d '\000\r\n' < "$alias_file" 2>/dev/null)"
+	case "$dt_path" in
+		/*) ;;
+		*) return 1 ;;
+	esac
+	case "$dt_path" in
+		*..*) return 1 ;;
+	esac
+	if [ -r "${DT_ROOT}${dt_path}/label" ]; then
+		lbl="$(tr -d '\000\r\n' < "${DT_ROOT}${dt_path}/label" 2>/dev/null)"
+		case "$lbl" in
+			''|*/*|*..*) ;;
+			*)
+				if [ -d "$SYS_LEDS/$lbl" ]; then
+					printf '%s\n' "$SYS_LEDS/$lbl"
+					return 0
+				fi
+				;;
+		esac
+	fi
+	return 1
+}
+
 find_power_led() {
-	local led
+	local led dt_led
 	if [ -n "$POWER_LED_NAME" ] && [ -d "$SYS_LEDS/$POWER_LED_NAME" ]; then
 		printf '%s\n' "$SYS_LEDS/$POWER_LED_NAME"
 		return 0
 	fi
+	dt_led="$(dt_running_led 2>/dev/null || true)"
+	if [ -n "$dt_led" ] && [ -d "$dt_led" ] && grep -qw "timer" "$dt_led/trigger" 2>/dev/null; then
+		printf '%s\n' "$dt_led"
+		return 0
+	fi
 	for led in "$SYS_LEDS"/*green*power* "$SYS_LEDS"/*blue*power* "$SYS_LEDS"/*white*power* \
-	           "$SYS_LEDS"/*green*status* "$SYS_LEDS"/*blue*status* "$SYS_LEDS"/*white*status*; do
+	           "$SYS_LEDS"/*green*status* "$SYS_LEDS"/*blue*status* "$SYS_LEDS"/*white*status* \
+	           "$SYS_LEDS"/*green*:system "$SYS_LEDS"/*blue*:system "$SYS_LEDS"/*white*:system \
+	           "$SYS_LEDS"/*green*:sys "$SYS_LEDS"/*blue*:sys "$SYS_LEDS"/*white*:sys; do
 		if [ -d "$led" ] && grep -qw "timer" "$led/trigger" 2>/dev/null; then
 			printf '%s\n' "$led"
 			return 0
 		fi
 	done
-	for led in "$SYS_LEDS"/*power* "$SYS_LEDS"/*status*; do
+	for led in "$SYS_LEDS"/*power* "$SYS_LEDS"/*status* "$SYS_LEDS"/*:system "$SYS_LEDS"/*:sys; do
 		if [ -d "$led" ] && grep -qw "timer" "$led/trigger" 2>/dev/null; then
 			printf '%s\n' "$led"
 			return 0
 		fi
 	done
+	if [ -n "$dt_led" ] && [ -d "$dt_led" ]; then
+		printf '%s\n' "$dt_led"
+		return 0
+	fi
 	for led in "$SYS_LEDS"/*green*power* "$SYS_LEDS"/*blue*power* "$SYS_LEDS"/*white*power* \
-	           "$SYS_LEDS"/*green*status* "$SYS_LEDS"/*blue*status* "$SYS_LEDS"/*white*status*; do
+	           "$SYS_LEDS"/*green*status* "$SYS_LEDS"/*blue*status* "$SYS_LEDS"/*white*status* \
+	           "$SYS_LEDS"/*green*:system "$SYS_LEDS"/*blue*:system "$SYS_LEDS"/*white*:system \
+	           "$SYS_LEDS"/*green*:sys "$SYS_LEDS"/*blue*:sys "$SYS_LEDS"/*white*:sys; do
 		if [ -d "$led" ]; then
 			printf '%s\n' "$led"
 			return 0
 		fi
 	done
-	for led in "$SYS_LEDS"/*power* "$SYS_LEDS"/*status*; do
+	for led in "$SYS_LEDS"/*power* "$SYS_LEDS"/*status* "$SYS_LEDS"/*:system "$SYS_LEDS"/*:sys; do
 		if [ -d "$led" ]; then
 			printf '%s\n' "$led"
 			return 0
@@ -1128,7 +1188,7 @@ refresh_auto_protected_ports() {
 	up_ifaces="$(_extract_uci_wan_ifaces)"
 
 	if command -v ip >/dev/null 2>&1; then
-		rt_out="$({ ip -4 route show default 2>/dev/null; ip -6 route show default 2>/dev/null; } || true)"
+		rt_out="$({ ip -4 route show default 2>/dev/null; ip -6 route show default 2>/dev/null; } | awk '$1 == "default"' || true)"
 		rt_devs="$(printf '%s\n' "$rt_out" | awk '
 			{ for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }
 		')"
@@ -1773,6 +1833,7 @@ run_daemon() {
 
 	ensure_state_dir || return 1
 	printf '%s\n' "$$" > "$PID_FILE"
+	printf '%s\n' "UNKNOWN" > "$GRID_FILE"
 	if has_active_owl_state; then
 		[ -s "$RADIOS_DOWN_FILE" ] && printf '%s\n' "OWL_STAGE2" > "$STATE_FILE" || printf '%s\n' "OWL_STAGE1" > "$STATE_FILE"
 	else
@@ -1838,6 +1899,7 @@ run_daemon() {
 				cur_grid="OFFLINE"
 			fi
 			grid_checked=1
+			[ "$STOP_REQ" = "1" ] && break
 			[ "$WAKE_REQ" = "1" ] && continue
 
 			# Remember canary baseline when button was pressed; auto-release to AUTO once canaries flip
@@ -1850,6 +1912,7 @@ run_daemon() {
 				recovery_cnt=0
 				outage_cnt=$((outage_cnt + 1))
 				if [ "$outage_cnt" -ge "$OUTAGE_CYCLES" ]; then
+					printf '%s\n' "OFFLINE" > "$GRID_FILE"
 					prev_ovr="$ovr"
 					if [ "$prev_ovr" = "FORCE_OWL" ] && { [ "$stage" -ge 1 ] || has_stage1_state; } && [ -x "$HOOK_DIR/owl-on.sh" ]; then
 						run_hook "$HOOK_DIR/owl-on.sh" "on" "outage" || true
@@ -1863,6 +1926,7 @@ run_daemon() {
 				outage_cnt=0
 				recovery_cnt=$((recovery_cnt + 1))
 				if [ "$recovery_cnt" -ge "$RECOVERY_CYCLES" ]; then
+					printf '%s\n' "ONLINE" > "$GRID_FILE"
 					prev_ovr="$ovr"
 					if [ "$prev_ovr" = "FORCE_NORMAL" ] && [ "$stage" -eq 0 ] && ! has_active_owl_state && [ -x "$HOOK_DIR/owl-off.sh" ]; then
 						run_hook "$HOOK_DIR/owl-off.sh" "off" "recovery" || true
@@ -1885,12 +1949,16 @@ run_daemon() {
 				else
 					cur_grid="OFFLINE"
 				fi
+				[ "$STOP_REQ" = "1" ] && break
 				[ "$WAKE_REQ" = "1" ] && continue
 			fi
 			if [ "$cur_grid" = "ONLINE" ]; then
 				outage_cnt=0
 				idle_sec=0
 				[ "$grid_checked" = "0" ] && recovery_cnt=$((recovery_cnt + 1))
+				if [ "$recovery_cnt" -ge "$RECOVERY_CYCLES" ]; then
+					printf '%s\n' "ONLINE" > "$GRID_FILE"
+				fi
 				if { [ "$stage" -gt 0 ] || has_active_owl_state; } && [ "$recovery_cnt" -ge "$RECOVERY_CYCLES" ]; then
 					restore_normal 0 "recovery"
 					stage=0
@@ -1899,6 +1967,7 @@ run_daemon() {
 				recovery_cnt=0
 				[ "$grid_checked" = "0" ] && outage_cnt=$((outage_cnt + 1))
 				if [ "$outage_cnt" -ge "$OUTAGE_CYCLES" ]; then
+					printf '%s\n' "OFFLINE" > "$GRID_FILE"
 					if [ "$stage" -lt 1 ]; then
 						apply_owl_stage1 "outage"
 						stage=1
@@ -1912,15 +1981,20 @@ run_daemon() {
 							;;
 						aggressive)
 							if [ "$stage" -lt 2 ]; then
-								[ -s "$RADIOS_DOWN_FILE" ] && stage=2
-								[ "$stage" -lt 2 ] && apply_owl_stage2
-								[ -s "$RADIOS_DOWN_FILE" ] && stage=2
+								if [ -s "$RADIOS_DOWN_FILE" ]; then
+									stage=2
+									printf '%s\n' "OWL_STAGE2" > "$STATE_FILE"
+								else
+									apply_owl_stage2
+									[ -s "$RADIOS_DOWN_FILE" ] && stage=2
+								fi
 							fi
 							[ "$stage" -ge 2 ] && reconcile_stage2_radios
 							;;
 						smart)
 							if [ "$stage" -lt 2 ] && [ -s "$RADIOS_DOWN_FILE" ]; then
 								stage=2
+								printf '%s\n' "OWL_STAGE2" > "$STATE_FILE"
 								reconcile_stage2_radios
 							elif [ "$stage" -lt 2 ]; then
 								wstatus="$(ubus call network.wireless status 2>/dev/null || true)"
@@ -1965,23 +2039,26 @@ run_daemon() {
 	done
 
 	restore_normal 1 "shutdown"
-	[ "$(cat "$PID_FILE" 2>/dev/null)" = "$$" ] && rm -f "$PID_FILE"
+	if [ "$(cat "$PID_FILE" 2>/dev/null)" = "$$" ]; then
+		rm -f "$PID_FILE" "$GRID_FILE"
+	fi
 	log_info "Stopped owld cleanly"
 	return 0
 }
 
 cmd_status() {
 	load_config || true
-	local st ovr ovr_grid pid radios_owl
+	local st ovr ovr_grid live_grid pid radios_owl
 	st="$(cat "$STATE_FILE" 2>/dev/null || echo NORMAL)"
 	ovr="$(cat "$OVR_FILE" 2>/dev/null || echo AUTO)"
 	ovr_grid="$(cat "$OVR_GRID_FILE" 2>/dev/null || echo none)"
+	live_grid="$(cat "$GRID_FILE" 2>/dev/null || echo unknown)"
 	pid="$(cat "$PID_FILE" 2>/dev/null || echo none)"
 	radios_owl="$(get_owl_radios 2>/dev/null | tr '\n' ' ')"
 	printf 'version=%s\n' "$VERSION"
 	printf 'enabled=%s profile=%s\n' "$ENABLED" "$PROFILE"
 	printf 'state=%s override=%s pid=%s\n' "$st" "$ovr" "$pid"
-	printf 'override_grid=%s\n' "$ovr_grid"
+	printf 'grid=%s override_grid=%s\n' "$live_grid" "$ovr_grid"
 	printf 'owl_radios=%s\n' "${radios_owl:-none}"
 	printf 'canary_ips=%s\n' "${CANARY_IPS:-none}"
 	printf 'canary_macs=%s\n' "${CANARY_MACS:-none}"

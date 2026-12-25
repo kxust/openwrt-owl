@@ -278,7 +278,14 @@ def ensure_subdomain(cf_token: str, account_id: str, desired_subdomain: str) -> 
     )
     current = str((data.get("result") or {}).get("subdomain") or "").strip().lower() if status == 200 else ""
     if desired_subdomain:
-        if current != desired_subdomain:
+        if current and current != desired_subdomain:
+            fail(
+                f"Account already has workers.dev subdomain '{current}'. Cloudflare's public API only supports "
+                f"creating an initial subdomain and returns HTTP 409 (10036) when renaming an existing one. "
+                f"Omit --subdomain to keep '{current}', or rename it manually first in Cloudflare Dashboard "
+                f"(Workers & Pages -> Account details -> Subdomain -> Change; note this changes URLs for all Workers on the account)."
+            )
+        if not current:
             cf_request(
                 "PUT",
                 f"/accounts/{account_id}/workers/subdomain",
@@ -345,7 +352,7 @@ def main() -> int:
     parser.add_argument("--worker-name", default="owl-notify", help="Cloudflare Worker script name (default: owl-notify)")
     parser.add_argument("--kv-title", default="OWL_STATE", help="KV namespace title (default: OWL_STATE)")
     parser.add_argument("--account-id", default="", help="Optional 32-hex Cloudflare Account ID (auto-detected if single account)")
-    parser.add_argument("--subdomain", default="", help="Optional neutral workers.dev subdomain to register or rename to")
+    parser.add_argument("--subdomain", default="", help="Optional workers.dev subdomain to register on a brand-new account that has no subdomain yet (existing subdomains can only be renamed in the Cloudflare Dashboard)")
     parser.add_argument("--lang", default="en", choices=("en", "uk"), help="Bot & dashboard language (default: en)")
     parser.add_argument("--timezone", default="UTC", help="IANA timezone (e.g. Europe/Kyiv)")
     parser.add_argument("--quiet-hours", default="", help="Default silent window HH:MM-HH:MM (e.g. 23:00-07:00)")

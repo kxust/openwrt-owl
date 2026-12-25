@@ -8,9 +8,11 @@ umask 022
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 ROOT_DIR=""
 BUTTON_NAME="none"
+BUTTON_EXPLICIT=0
 ACTION="install"
 ENABLE_SVC=0
 WITH_NOTIFY=0
+NOTIFY_EXPLICIT=0
 REMOVE_DHCP=0
 DRY_RUN=0
 
@@ -20,8 +22,11 @@ Usage: install.sh [options]
   --install           Install files and register /etc/sysupgrade.conf (default)
   --uninstall         Restore original state, disable service, remove installed files
   --remove-dhcp       With --uninstall: also remove Static DHCP hosts tagged owl_managed='1'
-  --button NAME       Button handler target: none (default), wps, rfkill, both, or auto
+  --button NAME       Button handler target: none (fresh default), wps, rfkill, both, or auto
+                      (omitting --button on upgrade preserves existing openwrt-owl button handler)
   --with-notify       Also install /etc/owl.d/owl-notify.sh (chmod 700) for Telegram/Cloudflare alerts
+                      (omitting on upgrade automatically refreshes an existing owl-notify.sh)
+  --without-notify    Explicitly skip refreshing /etc/owl.d/owl-notify.sh on upgrade
   --enable            Enable procd service (only if UCI enabled=1 is already configured)
   --root DIR          Target root prefix (for staging/testing; default: /)
   --dry-run           Print actions without writing
@@ -37,8 +42,10 @@ while [ "$#" -gt 0 ]; do
 			shift
 			[ "$#" -gt 0 ] || { echo "Missing value for --button" >&2; exit 1; }
 			BUTTON_NAME="$1"
+			BUTTON_EXPLICIT=1
 			;;
-		--with-notify) WITH_NOTIFY=1 ;;
+		--with-notify) WITH_NOTIFY=1; NOTIFY_EXPLICIT=1 ;;
+		--without-notify) WITH_NOTIFY=0; NOTIFY_EXPLICIT=1 ;;
 		--enable) ENABLE_SVC=1 ;;
 		--root)
 			shift
@@ -88,12 +95,14 @@ detect_button_name() {
 			return 0
 			;;
 		auto)
-			if [ -z "$ROOT_DIR" ] && [ -r /sys/kernel/debug/gpio ]; then
-				if grep -qiE 'wps|wifi' /sys/kernel/debug/gpio 2>/dev/null && ! grep -qi 'rfkill' /sys/kernel/debug/gpio 2>/dev/null; then
+			local gpio_file="${OWL_GPIO_DEBUG:-/sys/kernel/debug/gpio}" gpio_in
+			if { [ -z "$ROOT_DIR" ] || [ -n "${OWL_GPIO_DEBUG:-}" ]; } && [ -r "$gpio_file" ]; then
+				gpio_in="$(grep ') in ' "$gpio_file" 2>/dev/null || true)"
+				if printf '%s\n' "$gpio_in" | grep -qi 'wps' && ! printf '%s\n' "$gpio_in" | grep -qi 'rfkill'; then
 					printf 'wps\n'
 					return 0
 				fi
-				if grep -qi 'rfkill' /sys/kernel/debug/gpio 2>/dev/null && ! grep -qi 'wps' /sys/kernel/debug/gpio 2>/dev/null; then
+				if printf '%s\n' "$gpio_in" | grep -qi 'rfkill' && ! printf '%s\n' "$gpio_in" | grep -qi 'wps'; then
 					printf 'rfkill\n'
 					return 0
 				fi
@@ -217,6 +226,19 @@ do_install() {
 		echo "Preserving existing $ROOT_DIR/etc/config/owl"
 	fi
 
+	if [ "$BUTTON_EXPLICIT" = "0" ]; then
+		local has_wps=0 has_rfkill=0
+		[ -f "$ROOT_DIR/etc/rc.button/wps" ] && grep -q "openwrt-owl" "$ROOT_DIR/etc/rc.button/wps" 2>/dev/null && has_wps=1
+		[ -f "$ROOT_DIR/etc/rc.button/rfkill" ] && grep -q "openwrt-owl" "$ROOT_DIR/etc/rc.button/rfkill" 2>/dev/null && has_rfkill=1
+		if [ "$has_wps" = "1" ] && [ "$has_rfkill" = "1" ]; then
+			BUTTON_NAME="both"
+		elif [ "$has_wps" = "1" ]; then
+			BUTTON_NAME="wps"
+		elif [ "$has_rfkill" = "1" ]; then
+			BUTTON_NAME="rfkill"
+		fi
+	fi
+
 	btn_target="$(detect_button_name)"
 	if [ "$btn_target" != "none" ]; then
 		btn_list="$btn_target"
@@ -242,6 +264,10 @@ do_install() {
 			*) restore_button_handler "$b" ;;
 		esac
 	done
+
+	if [ "$NOTIFY_EXPLICIT" = "0" ] && [ -f "$ROOT_DIR/etc/owl.d/owl-notify.sh" ]; then
+		WITH_NOTIFY=1
+	fi
 
 	if [ "$WITH_NOTIFY" = "1" ]; then
 		s_notify="$(src_file "examples/owl-notify.sh" "owl-notify.sh")"

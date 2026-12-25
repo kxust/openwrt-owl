@@ -106,7 +106,7 @@ In Option 2, unauthorized chats/users receive **no reply** (silent `200 OK`) for
           $env:CF_API_TOKEN='...'; $env:TG_BOT_TOKEN='...'; $env:TARGET_CHAT_IDS='111111,222222'; $env:ROUTER_SECRET='...'; $env:TG_WEBHOOK_SECRET='...'
           python "<skill-dir>/scripts/deploy_cf_worker.py" --worker-name owl-notify --lang uk --timezone Europe/Kyiv --quiet-hours 23:00-07:00 --daily 0 --weekly 1 --monthly 0
           ```
-        - Optional flags: `--subdomain <neutral-name>` (registers/renames the account's `*.workers.dev` subdomain so an email prefix is not exposed in the URL), `--account-id <32-hex>` (if the user has multiple CF accounts), `--update-code-only` (refreshes `worker.js` + `dashboard.js` later without touching existing KV/secrets/vars), and `--wait-tls 120` (automatically waits for Edge SSL provisioning and verifies HTTP `403` on `/dashboard?exp=1&sig=deadbeef`).
+        - Optional flags: `--subdomain <neutral-name>` (registers an initial `*.workers.dev` subdomain on brand-new accounts that have none yet; existing subdomains can only be renamed manually in Cloudflare Dashboard under **Workers & Pages → Account details → Subdomain → Change** because the public API returns HTTP 409 / 10036), `--account-id <32-hex>` (if the user has multiple CF accounts), `--update-code-only` (refreshes `worker.js` + `dashboard.js` later without touching existing KV/secrets/vars), and `--wait-tls 120` (automatically waits for Edge SSL provisioning and verifies HTTP `403` on `/dashboard?exp=1&sig=deadbeef`).
      3. Remind the user to **revoke/delete the temporary `CF_API_TOKEN`** in Cloudflare once `WORKER_URL=...` and `TLS_403_OK=1` succeed.
    - **Path B — Wrangler CLI (Node.js 18+):**
      ```sh

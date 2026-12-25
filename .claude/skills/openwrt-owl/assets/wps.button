@@ -29,17 +29,24 @@ pid_is_daemon() {
 }
 
 delegate_stock() {
+	local long_press="${1:-0}" target=""
+	shift 2>/dev/null || true
 	if [ -x "$ORIG_HANDLER" ]; then
-		exec "$ORIG_HANDLER" "$@"
+		target="$ORIG_HANDLER"
 	elif [ -x "$ROM_HANDLER" ] && ! grep -q "openwrt-owl" "$ROM_HANDLER" 2>/dev/null; then
-		exec "$ROM_HANDLER" "$@"
+		target="$ROM_HANDLER"
+	else
+		exit 0
 	fi
-	exit 0
+	if [ "$long_press" = "1" ] && grep -q 'pressed' "$target" 2>/dev/null && ! grep -q 'released' "$target" 2>/dev/null; then
+		ACTION="pressed" BUTTON="${BUTTON:-$BTN_NAME}" exec "$target" "$@"
+	fi
+	exec "$target" "$@"
 }
 
 pid="$(cat "$PID_FILE" 2>/dev/null)"
 if ! pid_is_daemon "$pid"; then
-	delegate_stock "$@"
+	delegate_stock 0 "$@"
 fi
 
 [ "$ACTION" = "released" ] || exit 0
@@ -50,7 +57,7 @@ case "${SEEN:-0}" in
 esac
 
 if [ "$seen" -gt 3 ]; then
-	delegate_stock "$@"
+	delegate_stock 1 "$@"
 fi
 
 _state_dir_ok() {

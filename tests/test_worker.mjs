@@ -758,6 +758,269 @@ async function runTests() {
     console.log("  [OK] 12. Per-chat Daily/Weekly/Monthly auto-report toggles (/reports, rep:d/w/m)");
   }
 
+  // 13. Reboot during blackout: cold-boot grid=unknown never triggers false "power restored", follow-up confirms true state
+  {
+    const kv = createMockKv();
+    const env = createEnv(kv, {
+      TARGET_CHAT_IDS: "909090",
+      QUIET_HOURS: "",
+      TIMEZONE: "Europe/Kyiv",
+    });
+    fakeNowSec = Math.floor(Date.parse("2025-05-05T10:00:00Z") / 1000);
+    await postHeartbeat(env, { grid: "online", state: "NORMAL", override: "AUTO", router: "Archer" });
+    advanceSec(300);
+    await postEvent(env, { event: "on", reason: "outage", profile: "aggressive", router: "Archer", ts: String(fakeNowSec) });
+    advanceSec(1800);
+    await postHeartbeat(env, { grid: "offline", state: "OWL_STAGE2", override: "AUTO", router: "Archer" });
+    advanceSec(700);
+    await worker.scheduled({}, env); // UPS battery depleted
+
+    // 13a: Router reboots on secondary powerbank during blackout; cron fires BEFORE owld finishes first canary probe (grid=unknown)
+    advanceSec(600);
+    tgCalls = [];
+    await postHeartbeat(env, { grid: "unknown", state: "NORMAL", override: "AUTO", router: "Archer" });
+    assert.equal(tgCalls.length, 1);
+    assert.doesNotMatch(tgCalls[0].payload.text, /повернулося/, "grid=unknown reboot heartbeat must NEVER falsely claim power restored");
+    assert.match(tgCalls[0].payload.text, /стан 230 В уточнюється/);
+    const stMid = JSON.parse(kv.store.get("router_state"));
+    assert.equal(stMid.grid, "offline", "grid=unknown must preserve offline grid state");
+    assert.equal(stMid.awaiting_post_boot_grid, true);
+
+    // 13b: Next heartbeat arrives with live grid=offline -> confirms still running on UPS without 230V
+    advanceSec(300);
+    tgCalls = [];
+    await postHeartbeat(env, { grid: "offline", state: "OWL_STAGE2", override: "AUTO", router: "Archer" });
+    assert.equal(tgCalls.length, 1);
+    assert.match(tgCalls[0].payload.text, /живлення від ДБЖ/);
+    assert.equal(JSON.parse(kv.store.get("router_state")).awaiting_post_boot_grid, false);
+
+    // 13c: Second depletion -> router boots when 230V IS back -> grid=unknown then grid=online confirms recovery!
+    advanceSec(700);
+    await worker.scheduled({}, env);
+    advanceSec(600);
+    tgCalls = [];
+    await postHeartbeat(env, { grid: "unknown", state: "NORMAL", override: "AUTO", router: "Archer" });
+    assert.equal(tgCalls.length, 1);
+    assert.doesNotMatch(tgCalls[0].payload.text, /повернулося/);
+
+    advanceSec(300);
+    tgCalls = [];
+    await postHeartbeat(env, { grid: "online", state: "NORMAL", override: "AUTO", router: "Archer" });
+    assert.equal(tgCalls.length, 1);
+    assert.match(tgCalls[0].payload.text, /світло \(230 В\) повернулося!/);
+    const stFinal = JSON.parse(kv.store.get("router_state"));
+    assert.equal(stFinal.grid, "online");
+    assert.equal(stFinal.outage_since, 0);
+    assert.equal(stFinal.awaiting_post_boot_grid, false);
+    console.log("  [OK] 13. Cold-boot grid=unknown during blackout prevents false recovery & confirms on next heartbeat");
+  }
+
+  // 14. Secondary powerbank return preserves ups_down in KV, event-first UPS return alerts, awaiting_post_boot_grid clears on /event, & DST segment start_hm/end_hm
+  {
+    const kv = createMockKv();
+    const env = createEnv(kv, {
+      TARGET_CHAT_IDS: "919191",
+      QUIET_HOURS: "",
+      TIMEZONE: "Europe/Kyiv",
+    });
+    // 14a: 10:00 outage -> 11:00 UPS dies -> 12:00 secondary powerbank (/heartbeat grid=offline) -> 13:00 recovery
+    const t10 = Math.floor(Date.parse("2025-05-10T07:00:00Z") / 1000); // 10:00 EEST
+    fakeNowSec = t10 - 300;
+    await postHeartbeat(env, { grid: "online", state: "NORMAL", override: "AUTO", router: "Archer" });
+
+    fakeNowSec = t10;
+    await postEvent(env, { event: "on", reason: "outage", profile: "aggressive", router: "Archer", ts: String(fakeNowSec) });
+    fakeNowSec = t10 + 3600; // 11:00
+    await postHeartbeat(env, { grid: "offline", state: "OWL_STAGE2", override: "AUTO", router: "Archer" });
+    fakeNowSec = t10 + 3600 + 700; // 11:11:40 cron detects UPS death (splitTs = 11:00, hold = 3600)
+    await worker.scheduled({}, env);
+
+    // 12:00 router returns on secondary powerbank during same blackout
+    fakeNowSec = t10 + 7200;
+    await postHeartbeat(env, { grid: "offline", state: "OWL_STAGE2", override: "AUTO", router: "Archer" });
+    const stAt12 = JSON.parse(kv.store.get("router_state"));
+    assert.equal(stAt12.open_interval.start, t10 + 7200, "post-ups_down outage open_interval must start at nowSec (12:00), NOT old outage_since (10:00)");
+    assert.equal(stAt12.outage_since, t10, "outage_since stays at 10:00 for total blackout duration");
+
+    // 13:00 mains power returns
+    fakeNowSec = t10 + 10800;
+    await postEvent(env, { event: "off", reason: "recovery", profile: "aggressive", router: "Archer", ts: String(fakeNowSec) });
+
+    const histMay = JSON.parse(kv.store.get("hist_2025-05"));
+    assert.equal(histMay.length, 3, `expected 3 non-overlapping intervals [10-11, 11-12, 12-13], got ${JSON.stringify(histMay)}`);
+    assert.ok(histMay[0].e <= histMay[1].s && histMay[1].e <= histMay[2].s, "history intervals must never overlap");
+
+    // Verify /api/stats preserves ups_down and depletion count
+    advanceSec(10);
+    tgCalls = [];
+    await postTelegram(env, { message: { chat: { id: 919191 }, from: { id: 919191 }, text: "/chart" } });
+    const pUrl = new URL(tgCalls[0].payload.reply_markup.inline_keyboard[0][0].url);
+    const apiResp = await worker.fetch(
+      new Request(`${WORKER_ORIGIN}/api/stats?view=today`, {
+        headers: { "X-Owl-Exp": pUrl.searchParams.get("exp"), "X-Owl-Sig": pUrl.searchParams.get("sig") },
+      }),
+      env
+    );
+    const statsData = await apiResp.json();
+    assert.equal(statsData.ups_stats.depletions, 1, "UPS depletion must NOT be wiped by returning on secondary powerbank");
+    assert.equal(statsData.logical_outages[0].ups_depleted, true);
+    assert.equal(statsData.logical_outages[0].ups_down_sec, 3600);
+
+    // 14b: /event outage arriving first after ups_offline must send UPS-online alert (not silenced as duplicate)
+    advanceSec(300);
+    await postEvent(env, { event: "on", reason: "outage", profile: "aggressive", router: "Archer", ts: String(fakeNowSec) });
+    advanceSec(1800);
+    await postHeartbeat(env, { grid: "offline", state: "OWL_STAGE2", override: "AUTO", router: "Archer" });
+    advanceSec(700);
+    await worker.scheduled({}, env); // ups_offline = true
+    advanceSec(600);
+    tgCalls = [];
+    await postEvent(env, { event: "on", reason: "outage", profile: "aggressive", router: "Archer", ts: String(fakeNowSec) });
+    assert.equal(tgCalls.length, 1, "event outage arriving first after ups_offline must alert router back online on UPS");
+    assert.match(tgCalls[0].payload.text, /живлення від ДБЖ/);
+    assert.equal(JSON.parse(kv.store.get("router_state")).open_interval.start, fakeNowSec);
+
+    // 14c: /event recovery must clear awaiting_post_boot_grid so next heartbeat does NOT send duplicate recovery alert
+    advanceSec(700);
+    await worker.scheduled({}, env); // ups_offline = true
+    advanceSec(600);
+    await postHeartbeat(env, { grid: "unknown", state: "NORMAL", override: "AUTO", router: "Archer" });
+    assert.equal(JSON.parse(kv.store.get("router_state")).awaiting_post_boot_grid, true);
+    advanceSec(60);
+    tgCalls = [];
+    await postEvent(env, { event: "off", reason: "recovery", profile: "aggressive", router: "Archer", ts: String(fakeNowSec) });
+    assert.equal(tgCalls.length, 1);
+    assert.equal(JSON.parse(kv.store.get("router_state")).awaiting_post_boot_grid, false, "/event recovery must clear awaiting_post_boot_grid");
+    advanceSec(300);
+    tgCalls = [];
+    await postHeartbeat(env, { grid: "online", state: "NORMAL", override: "AUTO", router: "Archer" });
+    assert.equal(tgCalls.length, 0, "subsequent heartbeat after /event recovery must NOT duplicate alert");
+
+    // 14d: DST spring-forward day (2025-03-30 Europe/Kyiv) segments carry exact local start_hm/end_hm ("14:00"->"16:00")
+    const dstKv = createMockKv();
+    const dstEnv = createEnv(dstKv, { TIMEZONE: "Europe/Kyiv", TARGET_CHAT_IDS: "929292" });
+    const dayStartUtc = Math.floor(Date.parse("2025-03-29T22:00:00Z") / 1000);
+    const outS = Math.floor(Date.parse("2025-03-30T11:00:00Z") / 1000); // 14:00 EEST
+    const outE = Math.floor(Date.parse("2025-03-30T13:00:00Z") / 1000); // 16:00 EEST
+    fakeNowSec = Math.floor(Date.parse("2025-03-30T17:00:00Z") / 1000);
+    await dstKv.put(
+      "router_state",
+      JSON.stringify({ grid: "online", router: "Archer", first_seen: dayStartUtc, last_seen: fakeNowSec, worker_origin: WORKER_ORIGIN })
+    );
+    await dstKv.put("hist_2025-03", JSON.stringify([{ t: "outage", s: outS, e: outE }]));
+    tgCalls = [];
+    await postTelegram(dstEnv, { message: { chat: { id: 929292 }, from: { id: 929292 }, text: "/chart" } });
+    const dUrl = new URL(tgCalls[0].payload.reply_markup.inline_keyboard[0][0].url);
+    const dResp = await worker.fetch(
+      new Request(`${WORKER_ORIGIN}/api/stats?view=today`, {
+        headers: { "X-Owl-Exp": dUrl.searchParams.get("exp"), "X-Owl-Sig": dUrl.searchParams.get("sig") },
+      }),
+      dstEnv
+    );
+    const dData = await dResp.json();
+    const outSeg = dData.days[0].segments.find((s) => s.type === "outage");
+    assert.ok(outSeg, "outage segment must exist on DST day");
+    assert.equal(outSeg.start_hm, "14:00", "DST segment start_hm must be local 14:00 (not shifted 13:00)");
+    assert.equal(outSeg.end_hm, "16:00", "DST segment end_hm must be local 16:00 (not shifted 15:00)");
+    console.log("  [OK] 14. Secondary powerbank KV integrity, event-first UPS return, post-boot dedup & DST segment times");
+  }
+
+  // 15. UPS dying within < 5 min of blackout (before first heartbeat) must classify as UPS depletion, not WAN/Offline
+  {
+    const kv = createMockKv();
+    const env = createEnv(kv, {
+      TARGET_CHAT_IDS: "939393",
+      QUIET_HOURS: "",
+      TIMEZONE: "Europe/Kyiv",
+    });
+    const fetchTodayStats = async () => {
+      tgCalls = [];
+      await postTelegram(env, { message: { chat: { id: 939393 }, from: { id: 939393 }, text: "/chart" } });
+      const u = new URL(tgCalls[0].payload.reply_markup.inline_keyboard[0][0].url);
+      const r = await worker.fetch(
+        new Request(`${WORKER_ORIGIN}/api/stats?view=today`, {
+          headers: { "X-Owl-Exp": u.searchParams.get("exp"), "X-Owl-Sig": u.searchParams.get("sig") },
+        }),
+        env
+      );
+      return r.json();
+    };
+
+    const tBase = Math.floor(Date.parse("2025-05-12T06:00:00Z") / 1000); // 09:00 EEST
+    fakeNowSec = tBase;
+    await postHeartbeat(env, { grid: "online", state: "NORMAL", override: "AUTO", router: "Archer" });
+
+    // 15a: 10:00 /event outage -> UPS dies within 3 min (no heartbeat arrives) -> 10:12 scheduled() triggers
+    fakeNowSec = tBase + 3600;
+    await postEvent(env, { event: "on", reason: "outage", profile: "aggressive", router: "Archer", ts: String(fakeNowSec) });
+    fakeNowSec = tBase + 3600 + 720;
+    await worker.scheduled({}, env);
+
+    const stDown = JSON.parse(kv.store.get("router_state"));
+    assert.equal(stDown.ups_offline, true);
+    assert.equal(stDown.open_interval.type, "ups_down");
+    assert.equal(stDown.open_interval.hold_sec, 0);
+    assert.equal(stDown.open_interval.dep, true, "short (<5m) UPS depletion must set open_interval.dep = true");
+
+    // While still down, /api/stats must already classify as UPS depletion (not WAN/Offline)
+    const openStats = await fetchTodayStats();
+    assert.equal(openStats.ups_stats.depletions, 1, "open <5m depletion must count in ups_stats.depletions");
+    assert.equal(openStats.ups_stats.avg_hold_sec, 0);
+    assert.equal(openStats.logical_outages[0].ups_depleted, true);
+
+    // 11:00 router returns with mains online
+    fakeNowSec = tBase + 7200;
+    await postHeartbeat(env, { grid: "online", state: "NORMAL", override: "AUTO", router: "Archer" });
+
+    const hist = JSON.parse(kv.store.get("hist_2025-05"));
+    assert.equal(hist.length, 1);
+    assert.equal(hist[0].t, "ups_down");
+    assert.equal(hist[0].dep, 1, "persisted <5m ups_down history entry must carry dep: 1");
+
+    const closedStats = await fetchTodayStats();
+    assert.equal(closedStats.ups_stats.depletions, 1, "persisted <5m depletion must count in ups_stats.depletions");
+    assert.equal(closedStats.ups_stats.avg_hold_sec, 0);
+    assert.equal(closedStats.logical_outages[0].ups_depleted, true);
+    assert.equal(closedStats.logical_outages[0].hold_sec, 0);
+
+    // Telegram /log must show "Сів ДБЖ" (NOT "Офлайн / WAN") and omit bogus "0 хв" average hold line
+    advanceSec(10);
+    tgCalls = [];
+    await postTelegram(env, { message: { chat: { id: 939393 }, from: { id: 939393 }, text: "/log" } });
+    assert.match(tgCalls[0].payload.text, /1 розряд/);
+    assert.match(tgCalls[0].payload.text, /Сів ДБЖ/);
+    assert.doesNotMatch(tgCalls[0].payload.text, /Офлайн \/ WAN/);
+    assert.doesNotMatch(tgCalls[0].payload.text, /Тримає в середньому/);
+
+    // 15b: Second blackout with known 1h hold (3600s) -> depletions=2, avg_hold_sec stays 3600 (not dragged down by 0)
+    fakeNowSec = tBase + 10800; // 12:00
+    await postEvent(env, { event: "on", reason: "outage", profile: "aggressive", router: "Archer", ts: String(fakeNowSec) });
+    fakeNowSec = tBase + 14400; // 13:00
+    await postHeartbeat(env, { grid: "offline", state: "OWL_STAGE2", override: "AUTO", router: "Archer" });
+    fakeNowSec = tBase + 14400 + 720; // 13:12 UPS dies after 1h hold
+    await worker.scheduled({}, env);
+    fakeNowSec = tBase + 18000; // 14:00 recovery
+    await postHeartbeat(env, { grid: "online", state: "NORMAL", override: "AUTO", router: "Archer" });
+
+    const stats2 = await fetchTodayStats();
+    assert.equal(stats2.ups_stats.depletions, 2);
+    assert.equal(stats2.ups_stats.avg_hold_sec, 3600, "unknown <5m hold (0s) must not drag down avg_hold_sec");
+    assert.equal(stats2.ups_stats.max_hold_sec, 3600);
+
+    // 15c: Subsequent pure WAN drop (grid === "online") must still classify as ups_depleted: false
+    fakeNowSec = tBase + 21600; // 15:00 online heartbeat
+    await postHeartbeat(env, { grid: "online", state: "NORMAL", override: "AUTO", router: "Archer" });
+    fakeNowSec = tBase + 21600 + 720; // 15:12 WAN drops
+    await worker.scheduled({}, env);
+    fakeNowSec = tBase + 23400; // 15:30 WAN restored
+    await postHeartbeat(env, { grid: "online", state: "NORMAL", override: "AUTO", router: "Archer" });
+
+    const stats3 = await fetchTodayStats();
+    assert.equal(stats3.ups_stats.depletions, 2, "pure WAN drop must NOT increment ups_stats.depletions");
+    assert.equal(stats3.logical_outages[0].ups_depleted, false, "pure WAN drop must stay ups_depleted: false");
+    console.log("  [OK] 15. Short (<5m) UPS depletion preserves dep=1, keeps avg_hold_sec clean & separates WAN drops");
+  }
+
   console.log("ALL WORKER & DASHBOARD TESTS PASSED.");
 }
 

@@ -60,11 +60,11 @@
    ```sh
    tar -C openwrt -cf - . | ssh -o BatchMode=yes root@<ROUTER_IP> 'umask 077 && rm -rf /tmp/owl-pkg && mkdir -m 700 /tmp/owl-pkg && tar -C /tmp/owl-pkg -xf - && sh /tmp/owl-pkg/install.sh; rc=$?; rm -rf /tmp/owl-pkg; exit $rc'
    ```
-   У Windows PowerShell зручніше використати legacy SCP (`scp -O`) замість пайпу `tar`:
+   У Windows PowerShell зручніше використати legacy SCP (`scp -O`) замість пайпу `tar` (передавайте папку `openwrt` без хвоста `/.`, щоб Dropbear не відхилив `.`):
    ```powershell
    ssh root@<ROUTER_IP> 'umask 077 && rm -rf /tmp/owl-pkg && mkdir -m 700 /tmp/owl-pkg'
-   scp -O -r openwrt/. root@<ROUTER_IP>:/tmp/owl-pkg/
-   ssh root@<ROUTER_IP> 'sh /tmp/owl-pkg/install.sh; rc=$?; rm -rf /tmp/owl-pkg; exit $rc'
+   scp -O -r openwrt root@<ROUTER_IP>:/tmp/owl-pkg/
+   ssh root@<ROUTER_IP> 'chmod -R go-rwx /tmp/owl-pkg && sh /tmp/owl-pkg/openwrt/install.sh; rc=$?; rm -rf /tmp/owl-pkg; exit $rc'
    ```
 
 2. Пропишіть ваші детектори 230 В та параметри (для `canary_ip` варто попередньо закріпити їм статичні адреси в `/etc/config/dhcp`):
@@ -81,8 +81,8 @@
 3. Перевірте конфіг і протестуйте роботу з 60-секундним автовідкатом:
    ```sh
    /usr/sbin/owld --check-config
-   umask 077 && mkdir -m 700 -p /tmp/owl && touch /tmp/owl/deadman.armed
-   (sleep 60; [ -f /tmp/owl/deadman.armed ] && /usr/sbin/owld --restore; rm -f /tmp/owl/deadman.armed) </dev/null >/dev/null 2>&1 &
+   umask 077 && ([ -d /tmp/owl ] && [ ! -L /tmp/owl ] || { rm -rf /tmp/owl && mkdir -m 700 /tmp/owl; }) && touch /tmp/owl/deadman.armed || exit 1
+   (trap '' HUP; sleep 60; [ -f /tmp/owl/deadman.armed ] && /usr/sbin/owld --restore; rm -f /tmp/owl/deadman.armed) </dev/null >/dev/null 2>&1 &
    /usr/sbin/owld --test-owl
 
    # Коли переконаєтесь, що 2,4 ГГц і LED поводяться нормально — відкотіться:
@@ -133,7 +133,7 @@ uci set owl.main.enabled='0' && uci commit owl
   ```
 - **Windows PowerShell:**
   ```powershell
-  Get-Content -Raw openwrt/install.sh | ssh root@<ROUTER_IP> 'sh -s -- --uninstall'
+  Get-Content -Raw openwrt/install.sh | ssh root@<ROUTER_IP> "tr -d '\r' | sh -s -- --uninstall"
   ```
 
 Ця команда зупиняє та вимикає сервіс, виконує `--restore`, повертає резервні або стокові `/rom` скрипти кнопок (лише якщо вони належать `openwrt-owl`), видаляє `/usr/sbin/owld`, `/etc/init.d/owl`, `/etc/config/owl`, `/etc/owl.d/owl-notify.sh`, `/etc/owl.d/notify.conf`, автозгенеровані рядки виклику `owl-notify.sh` у `/etc/owl.d/owl-{on,off}.sh` і запис `owl-notify.sh heartbeat` із cron, чистить `/etc/sysupgrade.conf` і стирає `/tmp/owl`.

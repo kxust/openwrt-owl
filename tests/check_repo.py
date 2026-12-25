@@ -65,15 +65,10 @@ def check_bashisms(errors: list[str]) -> None:
             errors.append(f"Missing shell script: {script.relative_to(ROOT)}")
             continue
         lines = script.read_text(encoding="utf-8").splitlines()
-        in_heredoc = False
         in_awk = False
         for idx, line in enumerate(lines, 1):
             stripped = line.strip()
-            if "<<" in line and "REMOTE_EOF" in line:
-                in_heredoc = True
-                continue
-            if in_heredoc and stripped == "REMOTE_EOF":
-                in_heredoc = False
+            if stripped in ("cat <<'REMOTE_EOF'", "REMOTE_EOF"):
                 continue
             if "awk " in line and "'" in line and line.count("'") % 2 == 1:
                 in_awk = True
@@ -232,6 +227,25 @@ def check_cf_deployer(errors: list[str]) -> None:
     )
     if upd_res.returncode != 0 or "update_code_only=1" not in upd_res.stdout:
         errors.append(f"deploy_cf_worker.py --update-code-only --dry-run failed: {upd_res.stderr or upd_res.stdout}")
+
+    # Verify ensure_subdomain refuses calling PUT on an existing account subdomain (Cloudflare public API returns 409 / 10036)
+    sub_check = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import sys; sys.path.insert(0, r'" + str(script.parent) + "'); "
+                "import deploy_cf_worker as d; "
+                "d.cf_request = lambda m, p, t, **kw: (200, {'success': True, 'result': {'subdomain': 'existing-sub'}}); "
+                "d.ensure_subdomain('tok', 'a'*32, 'new-sub')"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if sub_check.returncode == 0 or "Cloudflare Dashboard" not in sub_check.stderr:
+        errors.append("deploy_cf_worker.py ensure_subdomain must refuse renaming existing subdomain and point to Cloudflare Dashboard")
 
 
 def main() -> int:
